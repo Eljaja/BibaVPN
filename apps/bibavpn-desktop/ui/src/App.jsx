@@ -254,6 +254,8 @@ function AppInner() {
     main = (
       <ProfilesScreen
         cfg={cfg}
+        connectedProfileId={snap?.connected || ["connecting", "reconnecting", "disconnecting"].includes(snap?.phase)
+          ? snap?.cfg.active_profile_id : null}
         saveError={saveError}
         profileChecks={profileChecks}
         onSave={async (c) => {

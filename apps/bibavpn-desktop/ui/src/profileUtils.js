@@ -100,18 +100,28 @@ export function addProfile(cfg) {
   };
 }
 
+/** Remove in one update, retaining an existing profile when every profile is targeted. */
+export function removeProfiles(cfg, profileIds, protectedProfileId = null) {
+  const ids = new Set(profileIds);
+  let profiles = cfg.profiles.filter((p) => !ids.has(p.id) || p.id === protectedProfileId);
+  if (!profiles.length) {
+    const retained = getActiveProfile(cfg);
+    if (!retained) return cfg;
+    profiles = [retained];
+  }
+  if (profiles.length === cfg.profiles.length) return cfg;
+  const active = profiles.some((p) => p.id === cfg.active_profile_id)
+    ? cfg.active_profile_id : profiles[0].id;
+  return { ...cfg, profiles, active_profile_id: active };
+}
+
+/** Only explicit failures qualify; unknown, pending and cancelled results are retained. */
+export function removeFailedProfiles(cfg, results, protectedProfileId = null) {
+  return removeProfiles(cfg, results.filter((result) => result.status === "failed")
+    .map((result) => result.profileId), protectedProfileId);
+}
+
 /** @param {SavedConfig} cfg @param {string} profileId @returns {SavedConfig} */
 export function removeProfile(cfg, profileId) {
-  const rest = cfg.profiles.filter((p) => p.id !== profileId);
-  if (!rest.length) {
-    const id = newProfileId();
-    return {
-      ...cfg,
-      active_profile_id: id,
-      profiles: [emptyTunnelProfile(id, "Default")],
-    };
-  }
-  let active = cfg.active_profile_id;
-  if (active === profileId) active = rest[0].id;
-  return { ...cfg, profiles: rest, active_profile_id: active };
+  return removeProfiles(cfg, [profileId]);
 }
