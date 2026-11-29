@@ -1,36 +1,34 @@
-/** Design tokens — aligned with `united-design-new/app/state.jsx` + `bibavpn.html` page backdrop. */
-
 export const THEMES = {
   dark: {
-    bg: "#070809",
-    bgInk: "#090c10",
-    panel: "#0c1014",
-    panel2: "#10151b",
-    line: "#1a2028",
-    lineHi: "#2a3340",
-    text: "#d9e3d6",
-    textDim: "#6a7c78",
-    textMute: "#3f4a4e",
-    scanline: "rgba(110, 255, 150, 0.025)",
+    bg: "var(--color-bg)",
+    bgInk: "var(--color-bg-ink)",
+    panel: "var(--color-panel)",
+    panel2: "var(--color-panel-raised)",
+    line: "var(--color-line)",
+    lineHi: "var(--color-line-strong)",
+    text: "var(--color-text)",
+    textDim: "var(--color-text-secondary)",
+    textMute: "var(--color-text-muted)",
+    overlay: "var(--color-overlay)",
+    clear: "var(--color-clear)",
   },
 };
 
 export const ACCENTS = {
   white: {
-    hex: "#f4f4f0",
-    soft: "rgba(244,244,240,0.10)",
-    glow: "rgba(244,244,240,0.30)",
-    name: "WHITE",
+    hex: "var(--color-accent)",
+    soft: "var(--color-accent-soft)",
+    name: "White",
   },
 };
 
 export const SEMANTIC = {
-  err: "#FF5A5A",
-  warn: "#FFB84D",
-  ok: "#7CFF5A",
+  err: "var(--color-error)",
+  errSoft: "var(--color-error-soft)",
+  errFill: "var(--color-error-fill)",
+  warn: "var(--color-warning)",
+  ok: "var(--color-success)",
 };
 
-export const MONO =
-  '"IBM Plex Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace';
-export const SANS =
-  '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif';
+export const MONO = "var(--font-mono)";
+export const SANS = "var(--font-sans)";

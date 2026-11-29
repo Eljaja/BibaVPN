@@ -2,52 +2,6 @@ import React, { useState } from "react";
 import { useT } from "../ThemeContext.jsx";
 import { SEMANTIC, MONO, SANS } from "../theme.js";
 
-export function StatusDot({ state, size = 8, animate = true }) {
-  const { accent } = useT();
-  const color =
-    state === "connected"
-      ? accent.hex
-      : state === "connecting"
-        ? SEMANTIC.warn
-        : state === "error"
-          ? SEMANTIC.err
-          : "#4b5761";
-  const pulse = animate && state === "connecting";
-  return (
-    <span
-      style={{
-        position: "relative",
-        display: "inline-flex",
-        width: size,
-        height: size,
-      }}
-    >
-      <span
-        style={{
-          position: "absolute",
-          inset: 0,
-          borderRadius: "50%",
-          background: color,
-          boxShadow:
-            state === "idle" ? "none" : `0 0 ${size}px ${color}`,
-        }}
-      />
-      {pulse && (
-        <span
-          style={{
-            position: "absolute",
-            inset: 0,
-            borderRadius: "50%",
-            background: color,
-            animation: "biba-ping 1.2s ease-out infinite",
-            willChange: "transform, opacity",
-          }}
-        />
-      )}
-    </span>
-  );
-}
-
 export function Btn({
   kind = "ghost",
   block,
@@ -58,10 +12,8 @@ export function Btn({
 }) {
   const { theme, accent } = useT();
   const base = {
-    fontFamily: MONO,
-    fontSize: 12,
-    letterSpacing: 1.5,
-    textTransform: "uppercase",
+    fontFamily: SANS,
+    fontSize: 14,
     padding: "12px 18px",
     borderRadius: 4,
     cursor: disabled ? "not-allowed" : "pointer",
@@ -71,7 +23,7 @@ export function Btn({
     justifyContent: "center",
     gap: 10,
     width: block ? "100%" : "auto",
-    border: "1px solid transparent",
+    border: `1px solid ${theme.clear}`,
     fontWeight: 500,
     transition: "background-color 120ms, border-color 120ms, color 120ms, opacity 120ms",
     userSelect: "none",
@@ -79,23 +31,24 @@ export function Btn({
   let sx;
   if (kind === "primary") {
     sx = {
-      background: danger ? `rgba(255,90,90,0.14)` : accent.soft,
+      background: danger ? SEMANTIC.errFill : accent.soft,
       border: `1px solid ${danger ? SEMANTIC.err : accent.hex}`,
       color: danger ? SEMANTIC.err : accent.hex,
     };
   } else if (kind === "solid") {
-    sx = { background: accent.hex, color: "#061000", fontWeight: 600 };
+    sx = { background: accent.hex, color: theme.bg, fontWeight: 600 };
   } else {
     sx = {
-      background: "transparent",
-      border: `1px solid ${theme.line}`,
-      color: theme.text,
+      background: theme.clear,
+      border: `1px solid ${danger ? SEMANTIC.err : theme.line}`,
+      color: danger ? SEMANTIC.err : theme.text,
     };
   }
   return (
     <button
       type="button"
-      onClick={disabled ? undefined : onClick}
+      onClick={onClick}
+      disabled={disabled}
       style={{ ...base, ...sx }}
     >
       {children}
@@ -103,15 +56,24 @@ export function Btn({
   );
 }
 
+export function ScreenHeader({ title, leading }) {
+  const { theme } = useT();
+  return (
+    <header style={{ flexShrink: 0, padding: "16px 18px", borderBottom: `1px solid ${theme.line}`, display: "flex", alignItems: "center", gap: 10 }}>
+      {leading}
+      <h1 style={{ margin: 0, minWidth: 0, fontFamily: SANS, fontSize: 22, lineHeight: 1.2, fontWeight: 600, color: theme.text }}>{title}</h1>
+    </header>
+  );
+}
+
 export function TermHeading({ children, muted, style }) {
-  const { theme, accent } = useT();
+  const { theme } = useT();
   return (
     <div
       style={{
-        fontFamily: MONO,
-        fontSize: 11,
-        letterSpacing: 1.5,
-        textTransform: "uppercase",
+        fontFamily: SANS,
+        fontSize: 14,
+        fontWeight: 500,
         display: "flex",
         gap: 8,
         alignItems: "center",
@@ -119,7 +81,6 @@ export function TermHeading({ children, muted, style }) {
         ...style,
       }}
     >
-      <span style={{ color: accent.hex }}>&gt;</span>
       <span>{children}</span>
     </div>
   );
@@ -131,10 +92,8 @@ export function KV({ label, value, accent: useAccent, mono = true, hint }) {
     <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
       <div
         style={{
-          fontFamily: MONO,
-          fontSize: 9.5,
-          letterSpacing: 1.3,
-          textTransform: "uppercase",
+          fontFamily: SANS,
+          fontSize: 12,
           color: theme.textDim,
           display: "flex",
           justifyContent: "space-between",
@@ -172,7 +131,7 @@ export function KV({ label, value, accent: useAccent, mono = true, hint }) {
 }
 
 export function ExpandSection({ label, summary, defaultOpen = false, children }) {
-  const { theme, accent } = useT();
+  const { theme } = useT();
   const [open, setOpen] = useState(defaultOpen);
   return (
     <div
@@ -180,16 +139,16 @@ export function ExpandSection({ label, summary, defaultOpen = false, children })
         border: `1px solid ${theme.line}`,
         borderRadius: 4,
         background: theme.panel,
-        overflow: "hidden",
       }}
     >
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
         style={{
           width: "100%",
           padding: "14px 14px",
-          background: "transparent",
+          background: theme.clear,
           border: "none",
           display: "flex",
           alignItems: "center",
@@ -209,11 +168,9 @@ export function ExpandSection({ label, summary, defaultOpen = false, children })
         >
           <span
             style={{
-              fontFamily: MONO,
-              fontSize: 11,
-              color: theme.textDim,
-              letterSpacing: 1.5,
-              textTransform: "uppercase",
+              fontFamily: SANS,
+              fontSize: 14,
+              color: theme.text,
             }}
           >
             {label}
@@ -221,10 +178,9 @@ export function ExpandSection({ label, summary, defaultOpen = false, children })
           {summary && (
             <span
               style={{
-                fontFamily: MONO,
-                fontSize: 11,
-                color: accent.hex,
-                letterSpacing: 0.5,
+                fontFamily: SANS,
+                fontSize: 12,
+                color: theme.textDim,
               }}
             >
               {summary}
@@ -233,8 +189,8 @@ export function ExpandSection({ label, summary, defaultOpen = false, children })
         </div>
         <span
           style={{
-            fontFamily: MONO,
-            fontSize: 11,
+            fontFamily: SANS,
+            fontSize: 18,
             color: theme.textDim,
             transition: "transform .2s",
             transform: open ? "rotate(90deg)" : "rotate(0deg)",
@@ -265,22 +221,23 @@ export function Field({
   const { theme } = useT();
   const common = {
     width: "100%",
+    minWidth: 0,
     padding: "10px 12px",
+    fontFamily: SANS,
+    fontSize: 16,
     borderRadius: 4,
-    border: `1px solid ${theme.line}`,
+    border: `1px solid ${theme.lineHi}`,
     background: theme.bgInk,
     color: theme.text,
-    outline: "none",
   };
   return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+    <label style={{ display: "flex", flexDirection: "column", minWidth: 0, gap: 6 }}>
       <span
         style={{
-          fontFamily: MONO,
-          fontSize: 10,
-          letterSpacing: 1.2,
+          fontFamily: SANS,
+          fontSize: 13,
           color: theme.textDim,
-          textTransform: "uppercase",
+          overflowWrap: "anywhere",
         }}
       >
         {label}
@@ -305,7 +262,7 @@ export function Field({
         />
       )}
       {hint && (
-        <span style={{ fontFamily: MONO, fontSize: 10, color: theme.textDim, lineHeight: 1.4 }}>
+        <span style={{ fontFamily: SANS, fontSize: 12, color: theme.textDim, lineHeight: 1.4 }}>
           {hint}
         </span>
       )}
@@ -322,8 +279,8 @@ export function CheckRow({ label, checked, onChange, disabled }) {
         alignItems: "center",
         gap: 10,
         cursor: disabled ? "default" : "pointer",
-        fontFamily: MONO,
-        fontSize: 12,
+        fontFamily: SANS,
+        fontSize: 14,
         color: theme.text,
       }}
     >
