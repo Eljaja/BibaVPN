@@ -16,4 +16,8 @@ object VpnProtect {
         val s = vpn ?: return false
         return s.protect(fd)
     }
+
+    /** Profile probes also run while disconnected; an active service must protect their sockets. */
+    @JvmStatic
+    fun protectProfileCheckFd(fd: Int): Boolean = vpn?.protect(fd) ?: true
 }

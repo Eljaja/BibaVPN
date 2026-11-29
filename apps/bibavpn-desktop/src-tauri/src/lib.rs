@@ -6,6 +6,7 @@ mod control_plane_client;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod locale;
 mod logging;
+mod profile_checks;
 mod split_tunnel;
 
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
@@ -1376,6 +1377,7 @@ fn apply_pending_import(state: &AppState, app: &AppHandle) -> Result<(), String>
     // under `Inner`: the UI polls `get_state` and must not wait for them.
     // The IO lock keeps this transaction ordered with `save_config_cmd`.
     let _io = config_io_guard();
+    profile_checks::ensure_idle()?;
     let (pending, mut cfg) = {
         let mut g = lock_inner(&state.inner);
         let pending = g
@@ -2157,6 +2159,27 @@ async fn get_edit_config(state: State<'_, AppState>) -> Result<SavedConfig, Stri
 }
 
 #[tauri::command]
+async fn get_profile_checks_cmd(state: State<'_, AppState>) -> Result<profile_checks::ProfileChecks, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = lock_inner(&state.inner).cfg.clone();
+        profile_checks::snapshot(&cfg)
+    }).await.map_err(|e| format!("profile checks snapshot: {e}"))
+}
+
+#[tauri::command]
+async fn check_all_profiles_cmd(state: State<'_, AppState>, app: AppHandle) -> Result<profile_checks::ProfileChecks, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || profile_checks::start(state, app))
+        .await.map_err(|e| format!("profile checks start: {e}"))?
+}
+
+#[tauri::command]
+async fn cancel_profile_checks_cmd(app: AppHandle) -> profile_checks::ProfileChecks {
+    profile_checks::cancel(&app)
+}
+
+#[tauri::command]
 async fn save_config_cmd(
     cfg: serde_json::Value,
     state: State<'_, AppState>,
@@ -2166,6 +2189,7 @@ async fn save_config_cmd(
     tauri::async_runtime::spawn_blocking(move || {
         let (locale_changed, cfg_for_tray) = {
             let _io = config_io_guard();
+            profile_checks::ensure_idle()?;
             let (locale_changed, cfg_to_persist) = {
                 let mut g = lock_inner(&state.inner);
                 let old_locale = g.cfg.ui_locale.clone();
@@ -2247,6 +2271,7 @@ async fn apply_invite_cmd(
             // Decode the invite (passphrase KDF) and write the file outside `Inner`;
             // the IO lock keeps this ordered with `save_config_cmd`.
             let _io = config_io_guard();
+            profile_checks::ensure_idle()?;
             let mut cfg = lock_inner(&state.inner).cfg.clone();
             match apply_invite_to_cfg(&mut cfg) {
                 Ok(()) => {
@@ -2679,6 +2704,9 @@ pub fn run() -> anyhow::Result<()> {
             get_tunnel_status_cmd,
             get_edit_config,
             measure_server_rtt_cmd,
+            get_profile_checks_cmd,
+            check_all_profiles_cmd,
+            cancel_profile_checks_cmd,
             pick_installed_package_cmd,
             save_config_cmd,
             connect_cmd,

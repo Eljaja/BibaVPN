@@ -1,15 +1,14 @@
 import React from "react";
 import { useT } from "../ThemeContext.jsx";
-import { MONO } from "../theme.js";
+import { SANS } from "../theme.js";
 import { t } from "../i18n.js";
 
-/** united-design-new/app/mobile.jsx MobileTabs — ◈ ◉ ▤ */
 export function BottomNav({ value, onChange }) {
   const { theme, accent } = useT();
   const items = [
-    { id: "connect", label: t("nav_connect"), glyph: "◈" },
-    { id: "profiles", label: t("nav_profiles"), glyph: "◉" },
-    { id: "settings", label: t("nav_settings"), glyph: "▤" },
+    { id: "connect", label: t("nav_connect") },
+    { id: "profiles", label: t("nav_profiles") },
+    { id: "settings", label: t("nav_settings") },
   ];
   return (
     <nav
@@ -23,17 +22,17 @@ export function BottomNav({ value, onChange }) {
         alignItems: "stretch",
         borderTop: `1px solid ${theme.line}`,
         background: theme.bgInk,
-        boxShadow: "0 -8px 24px rgba(0,0,0,0.45)",
-        padding: "8px 6px max(16px, env(safe-area-inset-bottom, 0px))",
+        padding: "8px 6px 12px",
       }}
     >
-      {items.map(({ id, label, glyph }) => {
+      {items.map(({ id, label }) => {
         const active = value === id;
         return (
           <button
             key={id}
             type="button"
             onClick={() => onChange(/** @type {typeof id} */ (id))}
+            aria-current={active ? "page" : undefined}
             style={{
               flex: 1,
               display: "flex",
@@ -41,31 +40,20 @@ export function BottomNav({ value, onChange }) {
               alignItems: "center",
               justifyContent: "center",
               gap: 4,
-              background: "transparent",
+              background: active ? accent.soft : theme.clear,
               border: "none",
               cursor: "pointer",
-              padding: "6px 2px 0",
+              minHeight: 44,
+              padding: "10px 4px",
+              borderRadius: 4,
             }}
           >
             <span
               style={{
-                fontFamily: MONO,
-                fontSize: 16,
+                fontFamily: SANS,
+                fontSize: 13,
                 color: active ? accent.hex : theme.textDim,
-                lineHeight: 1,
-              }}
-              aria-hidden
-            >
-              {glyph}
-            </span>
-            <span
-              style={{
-                fontFamily: MONO,
-                fontSize: 9.5,
-                letterSpacing: 1,
-                color: active ? accent.hex : theme.textDim,
-                textTransform: "uppercase",
-                fontWeight: active ? 600 : 500,
+                fontWeight: active ? 600 : 400,
               }}
             >
               {label}

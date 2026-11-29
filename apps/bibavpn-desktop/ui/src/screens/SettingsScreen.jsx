@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../ThemeContext.jsx";
-import { Btn, Field, CheckRow } from "../ui/primitives.jsx";
+import { Btn, Field, CheckRow, ScreenHeader } from "../ui/primitives.jsx";
 import { t, tlsProfileSpecs } from "../i18n.js";
 import { setLanguageFromCfg } from "../i18n.js";
 import { getActiveProfile, patchActiveProfile } from "../profileUtils.js";
@@ -11,7 +11,7 @@ import {
 } from "../androidSplitPackages.js";
 import { groupBypassPresets, allSplitPresetIds } from "../splitPresets.js";
 import { useBypassPresets, presetLabel } from "../useBypassPresets.js";
-import { SEMANTIC } from "../theme.js";
+import { MONO, SANS, SEMANTIC } from "../theme.js";
 
 const U8_MAX = 255;
 const U32_MAX = 4294967295;
@@ -43,11 +43,10 @@ function SettingsSection({ theme, title, children }) {
     >
       <div
         style={{
-          fontFamily: "IBM Plex Mono",
-          fontSize: 11,
-          letterSpacing: 1.5,
-          color: theme.textDim,
-          textTransform: "uppercase",
+          fontFamily: SANS,
+          fontSize: 15,
+          fontWeight: 600,
+          color: theme.text,
           paddingBottom: 10,
           borderBottom: `1px solid ${theme.line}`,
         }}
@@ -217,43 +216,10 @@ export function SettingsScreen({
         flexDirection: "column",
       }}
     >
-      <header
-        style={{
-          flexShrink: 0,
-          display: "flex",
-          alignItems: "center",
-          gap: 10,
-          padding: "14px 16px",
-          borderBottom: `1px solid ${theme.line}`,
-        }}
-      >
-        {onBack ? (
-          <Btn
-            kind="ghost"
-            onClick={async () => {
-              if (await onPersist()) onBack();
-            }}
-          >
-            ←
-          </Btn>
-        ) : null}
-        <span
-          style={{
-            flex: 1,
-            minWidth: 0,
-            fontFamily: "IBM Plex Mono",
-            fontSize: 13,
-            letterSpacing: 1.5,
-            color: theme.text,
-            textTransform: "uppercase",
-          }}
-        >
-          {t("settings_heading")}
-        </span>
-        <Btn kind="ghost" onClick={onSave}>
-          {t("btn_save")}
-        </Btn>
-      </header>
+      <ScreenHeader
+        title={t("settings_heading")}
+        leading={onBack ? <Btn kind="ghost" onClick={async () => { if (await onPersist()) onBack(); }}>{t("back_aria")}</Btn> : null}
+      />
 
       <div
         style={{
@@ -275,10 +241,10 @@ export function SettingsScreen({
               padding: "10px 12px",
               borderRadius: 4,
               border: `1px solid ${SEMANTIC.err}`,
-              background: "rgba(255,90,90,0.08)",
+              background: SEMANTIC.errSoft,
               color: SEMANTIC.err,
-              fontFamily: "IBM Plex Mono",
-              fontSize: 11,
+              fontFamily: SANS,
+              fontSize: 13,
               display: "flex",
               flexDirection: "column",
               gap: 8,
@@ -291,14 +257,13 @@ export function SettingsScreen({
                 onClick={() => onDiscardChanges()}
                 style={{
                   alignSelf: "flex-start",
-                  background: "transparent",
+                  background: theme.clear,
                   border: `1px solid ${SEMANTIC.err}`,
                   color: SEMANTIC.err,
-                  fontFamily: "IBM Plex Mono",
-                  fontSize: 10,
+                  fontFamily: SANS,
+                  fontSize: 13,
                   padding: "6px 10px",
                   cursor: "pointer",
-                  textTransform: "uppercase",
                 }}
               >
                 {t("btn_discard_changes")}
@@ -312,10 +277,10 @@ export function SettingsScreen({
               padding: "10px 12px",
               borderRadius: 4,
               border: `1px solid ${SEMANTIC.err}`,
-              background: "rgba(255,90,90,0.08)",
+              background: SEMANTIC.errSoft,
               color: SEMANTIC.err,
-              fontFamily: "IBM Plex Mono",
-              fontSize: 11,
+              fontFamily: SANS,
+              fontSize: 13,
               display: "flex",
               flexDirection: "column",
               gap: 8,
@@ -327,14 +292,13 @@ export function SettingsScreen({
               onClick={() => onClearError()}
               style={{
                 alignSelf: "flex-start",
-                background: "transparent",
+                background: theme.clear,
                 border: `1px solid ${SEMANTIC.err}`,
                 color: SEMANTIC.err,
-                fontFamily: "IBM Plex Mono",
-                fontSize: 10,
+                fontFamily: SANS,
+                fontSize: 13,
                 padding: "6px 10px",
                 cursor: "pointer",
-                textTransform: "uppercase",
               }}
             >
               {t("btn_clear")}
@@ -385,6 +349,11 @@ export function SettingsScreen({
           />
         </SettingsSection>
 
+        <details>
+          <summary style={{ fontFamily: SANS, fontSize: 15, fontWeight: 600, cursor: "pointer" }}>
+            {t("more_summary")}
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 22, paddingTop: 18 }}>
         <SettingsSection theme={theme} title={t("settings_group_transport")}>
           <CheckRow
             label="use_tcp_mux"
@@ -409,7 +378,7 @@ export function SettingsScreen({
         </SettingsSection>
 
         <SettingsSection theme={theme} title={t("settings_group_shaping")}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}>
             <Field
               label="max_pad"
               type="number"
@@ -423,7 +392,7 @@ export function SettingsScreen({
               onChange={(v) => patchP({ decoy_max: intIn(v, 0, U8_MAX) })}
             />
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}>
             <Field
               label="junk_frames"
               type="number"
@@ -443,7 +412,7 @@ export function SettingsScreen({
             value={String(p.max_ws_binary)}
             onChange={(v) => patchP({ max_ws_binary: intIn(v, 1024, SAFE_MAX) })}
           />
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+          <div className="settings-field-grid" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
             <Field
               label="ping jitter %"
               type="number"
@@ -492,7 +461,7 @@ export function SettingsScreen({
         </SettingsSection>
 
         <SettingsSection theme={theme} title={t("settings_group_udp")}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+          <div className="settings-field-grid" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
             <Field label="udp_max_pad" value={p.udp_max_pad} onChange={(v) => patchP({ udp_max_pad: v })} />
             <Field
               label="udp_max_ws_binary"
@@ -509,7 +478,7 @@ export function SettingsScreen({
 
         <SettingsSection theme={theme} title={t("settings_group_tls")}>
           <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontFamily: "IBM Plex Mono", fontSize: 10, color: theme.textDim }}>
+            <span style={{ fontFamily: SANS, fontSize: 13, color: theme.textDim }}>
               tls_profile
             </span>
             <select
@@ -518,7 +487,7 @@ export function SettingsScreen({
               style={{
                 padding: "10px 12px",
                 borderRadius: 4,
-                border: `1px solid ${theme.line}`,
+                border: `1px solid ${theme.lineHi}`,
                 background: theme.bgInk,
                 color: theme.text,
               }}
@@ -531,7 +500,7 @@ export function SettingsScreen({
             </select>
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontFamily: "IBM Plex Mono", fontSize: 10, color: theme.textDim }}>
+            <span style={{ fontFamily: SANS, fontSize: 13, color: theme.textDim }}>
               {t("tls_stack_label")}
             </span>
             <select
@@ -540,7 +509,7 @@ export function SettingsScreen({
               style={{
                 padding: "10px 12px",
                 borderRadius: 4,
-                border: `1px solid ${theme.line}`,
+                border: `1px solid ${theme.lineHi}`,
                 background: theme.bgInk,
                 color: theme.text,
               }}
@@ -552,11 +521,11 @@ export function SettingsScreen({
             </select>
           </label>
           {boringWarn && (
-            <p style={{ color: SEMANTIC.warn, fontFamily: "IBM Plex Mono", fontSize: 11, margin: 0 }}>
+            <p style={{ color: SEMANTIC.warn, fontFamily: SANS, fontSize: 13, margin: 0 }}>
               {t("boring_unavailable")}
             </p>
           )}
-          <p style={{ color: theme.textDim, fontSize: 11, margin: 0 }}>{t("pin_rustls_only")}</p>
+          <p style={{ color: theme.textDim, fontSize: 13, margin: 0 }}>{t("pin_rustls_only")}</p>
           <Field
             label="pin_cert_pem"
             value={p.pin_cert_pem}
@@ -649,7 +618,7 @@ export function SettingsScreen({
             value={p.ws_accept_language}
             onChange={(v) => patchP({ ws_accept_language: v })}
           />
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 10 }}>
             <Field
               label={t("ws_jmin_label")}
               type="number"
@@ -668,6 +637,8 @@ export function SettingsScreen({
             />
           </div>
         </SettingsSection>
+          </div>
+        </details>
 
         <SettingsSection theme={theme} title={t("settings_group_split")}>
           {isAndroid && (
@@ -678,20 +649,20 @@ export function SettingsScreen({
             checked={p.split_tunnel_enabled}
             onChange={setSplitEnabled}
           />
-          <p style={{ color: theme.textDim, fontSize: 11, margin: 0 }}>{t("split_tunnel_reconnect")}</p>
+          <p style={{ color: theme.textDim, fontSize: 13, margin: 0 }}>{t("split_tunnel_reconnect")}</p>
           {bypassLoading && (
-            <p style={{ color: theme.textDim, fontSize: 11, margin: 0 }}>{t("split_tunnel_presets_loading")}</p>
+            <p style={{ color: theme.textDim, fontSize: 13, margin: 0 }}>{t("split_tunnel_presets_loading")}</p>
           )}
           {!bypassConfigured && !bypassLoading && (
-            <p style={{ color: SEMANTIC.warn, fontSize: 11, margin: 0 }}>{t("split_tunnel_api_not_configured")}</p>
+            <p style={{ color: SEMANTIC.warn, fontSize: 13, margin: 0 }}>{t("split_tunnel_api_not_configured")}</p>
           )}
           {bypassError && (
-            <p style={{ color: SEMANTIC.warn, fontSize: 11, margin: 0 }}>{bypassError}</p>
+            <p style={{ color: SEMANTIC.warn, fontSize: 13, margin: 0 }}>{bypassError}</p>
           )}
           {isAndroid && (
             <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}>
               <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={{ fontFamily: "IBM Plex Mono", fontSize: 10, color: theme.textDim }}>
+                <span style={{ fontFamily: SANS, fontSize: 13, color: theme.textDim }}>
                   {t("android_routing_mode_label")}
                 </span>
                 <select
@@ -700,12 +671,12 @@ export function SettingsScreen({
                   style={{
                     padding: "10px 12px",
                     borderRadius: 4,
-                    border: `1px solid ${theme.line}`,
+                    border: `1px solid ${theme.lineHi}`,
                     background: theme.bgInk,
                     color: theme.text,
                   }}
                 >
-                  <option value="system_vpn">system_vpn</option>
+                  <option value="system_vpn">{t("android_routing_system")}</option>
                 </select>
               </label>
               <CheckRow
@@ -720,11 +691,10 @@ export function SettingsScreen({
                       <div key={g.groupKey}>
                         <div
                           style={{
-                            fontFamily: "IBM Plex Mono",
-                            fontSize: 10,
+                            fontFamily: SANS,
+                            fontSize: 13,
                             color: theme.textDim,
                             marginBottom: 8,
-                            textTransform: "uppercase",
                           }}
                         >
                           {t(g.groupKey)}
@@ -747,7 +717,7 @@ export function SettingsScreen({
                   </Btn>
                   {(p.android_manual_split_packages || []).length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <span style={{ fontFamily: "IBM Plex Mono", fontSize: 10, color: theme.textDim }}>
+                      <span style={{ fontFamily: SANS, fontSize: 13, color: theme.textDim }}>
                         {t("android_split_added")}
                       </span>
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -757,8 +727,8 @@ export function SettingsScreen({
                             type="button"
                             onClick={() => removeManualPkg(pkg)}
                             style={{
-                              fontFamily: "IBM Plex Mono",
-                              fontSize: 11,
+                              fontFamily: MONO,
+                              fontSize: 12,
                               padding: "6px 10px",
                               borderRadius: 4,
                               border: `1px solid ${theme.line}`,
@@ -803,11 +773,10 @@ export function SettingsScreen({
                 <div key={g.groupKey}>
                   <div
                     style={{
-                      fontFamily: "IBM Plex Mono",
-                      fontSize: 10,
+                      fontFamily: SANS,
+                      fontSize: 13,
                       color: theme.textDim,
                       marginBottom: 8,
-                      textTransform: "uppercase",
                     }}
                   >
                     {t(g.groupKey)}
@@ -830,7 +799,7 @@ export function SettingsScreen({
 
         <SettingsSection theme={theme} title={t("settings_group_platform")}>
           <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontFamily: "IBM Plex Mono", fontSize: 10, color: theme.textDim }}>
+            <span style={{ fontFamily: SANS, fontSize: 13, color: theme.textDim }}>
               {t("lang_label")}
             </span>
             <select
@@ -843,7 +812,7 @@ export function SettingsScreen({
               style={{
                 padding: "10px 12px",
                 borderRadius: 4,
-                border: `1px solid ${theme.line}`,
+                border: `1px solid ${theme.lineHi}`,
                 background: theme.bgInk,
                 color: theme.text,
               }}

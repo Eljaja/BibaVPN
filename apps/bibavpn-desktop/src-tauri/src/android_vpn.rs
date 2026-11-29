@@ -306,6 +306,42 @@ pub fn tunnel_is_active(app: &AppHandle) -> Result<bool, String> {
     })
 }
 
+/// The Tauri library has a separate core instance from libbibavpn_jni.so. Its
+/// temporary check sockets therefore need their own hook, without changing JNI's VPN session.
+pub fn install_profile_check_protection(app: &AppHandle) -> Result<(), String> {
+    static PROTECTION: OnceLock<DirectBridge> = OnceLock::new();
+    if PROTECTION.get().is_none() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        with_main_webview_jni(app, move |env, activity| {
+            let result = (|| {
+                let cls = load_app_class(env, activity, "dev.bibavpn.core.VpnProtect")?;
+                let class = env.new_global_ref(&cls).map_err(|e| jni_string_err(env, e))?;
+                let _ = env.delete_local_ref(cls);
+                let vm = env.get_java_vm().map_err(|e| jni_string_err(env, e))?;
+                Ok::<_, String>(DirectBridge { vm, class })
+            })();
+            let _ = tx.send(result);
+        })?;
+        let bridge = rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "profile check protection timeout".to_string())??;
+        let _ = PROTECTION.set(bridge);
+    }
+    let bridge = PROTECTION.get().ok_or_else(|| "profile check protection unavailable".to_string())?;
+    bibavpn::outbound_protect::set_hook(Some(std::sync::Arc::new(move |fd| {
+        let mut env = bridge.vm.attach_current_thread()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let result = env.call_static_method(&bridge.class, "protectProfileCheckFd", "(I)Z", &[JValue::Int(fd)])
+            .and_then(|value| value.z());
+        clear_pending_exception(&mut env);
+        match result {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(std::io::Error::other("profile check socket protection rejected")),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
+    })));
+    Ok(())
+}
+
 fn parse_pick_reply(s: &str) -> Result<Option<String>, String> {
     let t = s.trim();
     if t.is_empty() || t == "CANCEL" {

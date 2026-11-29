@@ -1,7 +1,41 @@
+/* Hallmark · checked: 2026-11-29 · scope: app · shape: app screen · genre: modern-minimal · built: the project · redesign: polish · v2.0.0 */
+/* Critique: preserve the connection controls; remove terminal decoration and repeated copy. */
+/* Hallmark · waive 39b · existing 220px power control and multiline server button · The VPN screen keeps its single power action and complete server details as large touch targets. */
+:root {
+  color-scheme: dark;
+  --color-bg: #070809;
+  --color-bg-ink: #090c10;
+  --color-panel: #0c1014;
+  --color-panel-raised: #10151b;
+  --color-line: #273039;
+  --color-line-strong: #53606b;
+  --color-text: #e2e8e6;
+  --color-text-secondary: #9eaba8;
+  --color-text-muted: #8b9695;
+  --color-overlay: rgba(0, 0, 0, 0.72);
+  --color-clear: transparent;
+  --color-accent: #f4f4f0;
+  --color-accent-ink: var(--color-bg);
+  --color-accent-soft: rgba(244, 244, 240, 0.10);
+  --color-error: #ff7777;
+  --color-error-soft: rgba(255, 90, 90, 0.08);
+  --color-error-fill: rgba(255, 90, 90, 0.14);
+  --color-warning: #ffb84d;
+  --color-success: #a8d5b5;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", Menlo, Consolas, monospace;
+  scrollbar-color: var(--color-line-strong) var(--color-bg);
+}
+
 *,
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+::selection {
+  color: var(--color-accent-ink);
+  background: var(--color-accent);
 }
 
 html,
@@ -9,33 +43,36 @@ body,
 #root {
   height: 100%;
   margin: 0;
+  overflow-x: clip;
 }
 
 body {
-  font-family:
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    system-ui,
-    sans-serif;
+  font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
-  background: #070809;
-  color: #d9e3d6;
+  background: var(--color-bg);
+  color: var(--color-text);
 }
 
-@keyframes biba-ping {
-  0% {
-    transform: scale(1) translateZ(0);
-    opacity: 0.65;
-  }
-  65% {
-    transform: scale(1.28) translateZ(0);
-    opacity: 0;
-  }
-  100% {
-    transform: scale(1.28) translateZ(0);
-    opacity: 0;
-  }
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+summary:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--color-text-muted);
+}
+
+h1,
+h2,
+h3 {
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 input,
@@ -43,6 +80,44 @@ textarea,
 select,
 button {
   font: inherit;
+}
+
+button,
+summary {
+  touch-action: manipulation;
+}
+
+button:enabled:hover,
+summary:hover {
+  filter: brightness(1.12);
+}
+
+button:enabled:active,
+summary:active {
+  filter: brightness(0.9);
+}
+
+button:disabled,
+input:disabled,
+textarea:disabled,
+select:disabled {
+  cursor: not-allowed;
+}
+
+fieldset:disabled button {
+  opacity: 0.4;
+  color: var(--color-text-muted) !important;
+  background: var(--color-panel) !important;
+  cursor: not-allowed;
+}
+
+input:disabled,
+textarea:disabled,
+select:disabled {
+  opacity: 0.65;
+  color: var(--color-text-muted) !important;
+  background: var(--color-panel) !important;
+  cursor: not-allowed;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -53,5 +128,11 @@ button {
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
     transition-duration: 0.001ms !important;
+  }
+}
+
+@media (max-width: 560px) {
+  .settings-field-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
   }
 }

@@ -3,13 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ThemeProvider, useT } from "./ThemeContext.jsx";
 import { useVpn } from "./useVpn.jsx";
+import { useProfileChecks } from "./useProfileChecks.jsx";
 import { ConnectScreen } from "./screens/ConnectScreen.jsx";
 import { ProfilesScreen } from "./screens/ProfilesScreen.jsx";
 import { SettingsScreen } from "./screens/SettingsScreen.jsx";
 import { BottomNav } from "./components/BottomNav.jsx";
 import { Btn } from "./ui/primitives.jsx";
 import { t } from "./i18n.js";
-import { MONO, SANS } from "./theme.js";
+import { SANS } from "./theme.js";
 
 function cloneCfg(c) {
   return JSON.parse(JSON.stringify(c));
@@ -29,6 +30,8 @@ function AppInner() {
     getEditConfig,
   } = useVpn();
   const { theme } = useT();
+  const profileChecks = useProfileChecks(snap?.revision);
+  const checksLocked = !profileChecks.ready || profileChecks.starting || profileChecks.checks.running;
   const [tab, setTab] = useState("connect");
   /** @type {[import('./vpnTypes').SavedConfig | null, (c: import('./vpnTypes').SavedConfig | null) => void]} */
   const [draft, setDraft] = useState(null);
@@ -122,6 +125,7 @@ function AppInner() {
   }, [loadEditDraft]);
 
   const confirmPendingImport = useCallback(async () => {
+    if (checksLocked) return;
     setImportBusy(true);
     try {
       await invoke("confirm_pending_import_cmd");
@@ -134,7 +138,7 @@ function AppInner() {
     } finally {
       setImportBusy(false);
     }
-  }, [refresh]);
+  }, [refresh, checksLocked]);
 
   const cancelPendingImport = useCallback(async () => {
     try {
@@ -146,13 +150,14 @@ function AppInner() {
   }, []);
 
   const setCfg = useCallback((updater) => {
+    if (checksLocked) return;
     draftRevRef.current += 1;
     setDraft((d) => {
       if (!d) return null;
       return typeof updater === "function" ? updater(d) : updater;
     });
     setDraftDirty(true);
-  }, []);
+  }, [checksLocked]);
 
   /**
    * @returns {Promise<boolean>} `true` — сохранено или сохранять нечего.
@@ -161,6 +166,7 @@ function AppInner() {
    */
   const saveDraft = useCallback(async () => {
     if (!draft || !draftDirty) return true;
+    if (checksLocked) return false;
     const rev = draftRevRef.current;
     try {
       await saveCfg(draft);
@@ -180,7 +186,7 @@ function AppInner() {
       setSaveError({ message: String(e), at: Date.now() });
       return false;
     }
-  }, [draft, draftDirty, saveCfg, getEditConfig]);
+  }, [draft, draftDirty, saveCfg, getEditConfig, checksLocked]);
 
   const goTab = useCallback(
     async (/** @type {"connect" | "profiles" | "settings"} */ next) => {
@@ -201,7 +207,7 @@ function AppInner() {
   const connectPhasePending = sessionPending || Boolean(busy && snap && !snap.connected);
 
   async function handleToggleConnect() {
-    if (!snap || transitionBusy) return;
+    if (!snap || transitionBusy || checksLocked) return;
     try {
       if (snap.connected || sessionPending) await disconnect();
       else await connect();
@@ -212,7 +218,7 @@ function AppInner() {
   }
 
   async function handleToggleMesh(enabled) {
-    if (transitionBusy || meshBusy || sessionPending) return;
+    if (transitionBusy || meshBusy || sessionPending || checksLocked) return;
     setMeshBusy(true);
     setMeshError("");
     try {
@@ -234,7 +240,7 @@ function AppInner() {
 
   if (!snap) {
     return (
-      <div style={{ padding: 24, fontFamily: "IBM Plex Mono", color: "#6a7c78" }}>…</div>
+      <div role="status" style={{ padding: 24, fontFamily: SANS, color: theme.textDim }}>{t("loading")}</div>
     );
   }
 
@@ -248,7 +254,10 @@ function AppInner() {
     main = (
       <ProfilesScreen
         cfg={cfg}
+        connectedProfileId={snap?.connected || ["connecting", "reconnecting", "disconnecting"].includes(snap?.phase)
+          ? snap?.cfg.active_profile_id : null}
         saveError={saveError}
+        profileChecks={profileChecks}
         onSave={async (c) => {
           setDraft(c);
           let failure = null;
@@ -266,6 +275,7 @@ function AppInner() {
     );
   } else if (tab === "settings" && cfg) {
     main = (
+      <fieldset disabled={checksLocked} style={{ display: "contents" }}>
       <SettingsScreen
         cfg={cfg}
         setCfg={setCfg}
@@ -294,17 +304,18 @@ function AppInner() {
           await loadEditDraft();
         }}
       />
+      </fieldset>
     );
   } else if (tab === "profiles" || tab === "settings") {
     main = (
-      <div style={{ padding: 24, fontFamily: "IBM Plex Mono", color: "#6a7c78" }}>…</div>
+      <div role="status" style={{ padding: 24, fontFamily: SANS, color: theme.textDim }}>{t("loading")}</div>
     );
   } else {
     main = (
       <ConnectScreen
         snap={snap}
         connectPending={connectPhasePending}
-        busy={transitionBusy || meshBusy}
+        busy={transitionBusy || meshBusy || checksLocked}
         cancelable={sessionPending}
         reconnecting={snap.phase === "reconnecting"}
         onSettings={() => goTab("settings")}
@@ -322,13 +333,15 @@ function AppInner() {
       style={{
         minHeight: "100%",
         height: "100%",
+        width: "100%",
+        maxWidth: 760,
+        minWidth: 0,
+        margin: "0 auto",
+        fontFamily: SANS,
         display: "flex",
         flexDirection: "column",
         isolation: "isolate",
-        background: `
-          radial-gradient(1200px 800px at 20% 10%, rgba(244,244,240,0.025), transparent 60%),
-          radial-gradient(1200px 800px at 80% 90%, rgba(244,244,240,0.018), transparent 60%),
-          #070809`,
+        background: theme.bg,
       }}
     >
       <div
@@ -340,6 +353,14 @@ function AppInner() {
           zIndex: 0,
         }}
       >
+        {checksLocked && tab !== "profiles" && (
+          <div role="status" style={{ padding: "12px 18px", color: theme.textDim, fontFamily: SANS, fontSize: 12 }}>
+            <p style={{ margin: "0 0 8px" }}>{t("profile_checks_locked")}</p>
+            <Btn onClick={profileChecks.stop} disabled={!profileChecks.ready || profileChecks.checks.cancelling || profileChecks.starting}>
+              {t(profileChecks.checks.cancelling ? "profile_checks_cancelling" : "profile_check_cancel")}
+            </Btn>
+          </div>
+        )}
         {main}
       </div>
       {pendingImport && (
@@ -355,7 +376,8 @@ function AppInner() {
             alignItems: "center",
             justifyContent: "center",
             padding: 24,
-            background: "rgba(0,0,0,0.72)",
+            overflowY: "auto",
+            background: theme.overlay,
           }}
         >
           <div
@@ -366,18 +388,15 @@ function AppInner() {
               borderRadius: 8,
               border: `1px solid ${theme.line}`,
               background: theme.panel,
-              boxShadow: "0 24px 64px rgba(0,0,0,0.55)",
             }}
           >
             <h2
               id="import-confirm-title"
               style={{
                 margin: "0 0 14px",
-                fontFamily: MONO,
-                fontSize: 13,
+                fontFamily: SANS,
+                fontSize: 18,
                 fontWeight: 600,
-                letterSpacing: 1.2,
-                textTransform: "uppercase",
                 color: theme.text,
               }}
             >
@@ -394,11 +413,11 @@ function AppInner() {
             >
               {t("import_confirm_body", { cp_host: cpHost, vpn_host: vpnHost })}
             </p>
-            <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, justifyContent: "flex-end" }}>
               <Btn kind="ghost" onClick={cancelPendingImport} disabled={importBusy}>
                 {t("btn_cancel_import")}
               </Btn>
-              <Btn kind="primary" onClick={confirmPendingImport} disabled={importBusy}>
+              <Btn kind="primary" onClick={confirmPendingImport} disabled={importBusy || checksLocked}>
                 {t("btn_confirm_import")}
               </Btn>
             </div>

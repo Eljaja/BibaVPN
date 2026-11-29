@@ -1,6 +1,7 @@
 //! Yggdrasil transport for reaching a Biba server without its public IP.
 use std::net::{SocketAddr, SocketAddrV6};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io, pin::Pin, task::{Context, Poll}};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -54,6 +55,7 @@ pub struct MeshNode {
     core: Arc<Core>,
     pub netstack: Arc<YggNetstack>,
     peer_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    closed: AtomicBool,
 }
 
 impl MeshNode {
@@ -81,7 +83,7 @@ impl MeshNode {
                 }
             }
         });
-        Ok(Self { core, netstack, peer_task: std::sync::Mutex::new(Some(peer_task)) })
+        Ok(Self { core, netstack, peer_task: std::sync::Mutex::new(Some(peer_task)), closed: AtomicBool::new(false) })
     }
 
     pub async fn connected_peers(&self) -> usize {
@@ -89,16 +91,22 @@ impl MeshNode {
     }
 
     pub async fn shutdown(&self) {
-        if let Some(task) = self.peer_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let peer_task = self.peer_task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(task) = peer_task {
             task.abort();
+            let _ = task.await;
         }
         self.netstack.shutdown().await;
         let _ = self.core.close().await;
+        self.closed.store(true, Ordering::Release);
     }
 }
 
 impl Drop for MeshNode {
     fn drop(&mut self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(task) = self.peer_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             task.abort();
         }

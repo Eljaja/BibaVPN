@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Context;
 use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
@@ -54,26 +54,18 @@ use bytes::Bytes;
 /// SOCKS UDP: limit concurrent in-flight mux requests per datagram worker pool.
 const SOCKS_UDP_WORKERS: usize = 256;
 
-fn tcp_mux_connect_serial() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-fn tcp_mux_ready_notify() -> &'static tokio::sync::Notify {
-    static READY: OnceLock<tokio::sync::Notify> = OnceLock::new();
-    READY.get_or_init(tokio::sync::Notify::new)
-}
 
 async fn wait_for_mux_connect(
+    session: &SessionGuard,
     slot: &TcpMuxSlot,
     shutdown: &mut watch::Receiver<bool>,
-) -> anyhow::Result<Option<tokio::sync::MutexGuard<'static, ()>>> {
-    let serial = tcp_mux_connect_serial().lock();
+) -> anyhow::Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    let serial = session.mux_connect_serial.clone().lock_owned();
     tokio::pin!(serial);
     loop {
         // Register before observing the slot: publication between check and wait
         // must wake this caller even while secondary handshakes own the lock.
-        let ready = tcp_mux_ready_notify().notified();
+        let ready = session.mux_ready.notified();
         tokio::pin!(ready);
         ready.as_mut().enable();
         if *shutdown.borrow() {
@@ -125,6 +117,8 @@ struct SessionGuard {
     shutdown: watch::Receiver<bool>,
     tasks: Arc<StdMutex<Vec<JoinHandle<()>>>>,
     stopped: Arc<AtomicBool>,
+    mux_connect_serial: Arc<Mutex<()>>,
+    mux_ready: Arc<tokio::sync::Notify>,
 }
 
 fn abort_session_tasks_sync(session: &SessionGuard) {
@@ -161,6 +155,8 @@ impl SessionGuard {
             shutdown,
             tasks: Arc::new(StdMutex::new(Vec::new())),
             stopped: Arc::new(AtomicBool::new(false)),
+            mux_connect_serial: Arc::new(Mutex::new(())),
+            mux_ready: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -193,7 +189,17 @@ impl SessionGuard {
     }
 
     async fn abort_all(&self) {
-        abort_session_tasks_sync(self);
+        let handles = {
+            let mut handles = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            self.stopped.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *handles)
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
     }
 }
 
@@ -370,6 +376,8 @@ pub struct LocalClientOptions {
 #[derive(Clone)]
 struct ClientCfg {
     route: crate::yb_mesh::ServerRoute,
+    /// Temporary connectivity checks must never use process-global bypass routes.
+    force_tunnel: bool,
     server_host: String,
     server_port: u16,
     sni: String,
@@ -810,7 +818,7 @@ async fn connect_tcp_mux_handle_attempts(
     session: &SessionGuard,
 ) -> anyhow::Result<()> {
     let mut shutdown = session.shutdown_rx();
-    let Some(serial) = wait_for_mux_connect(tcp_mux_slot, &mut shutdown).await? else {
+    let Some(serial) = wait_for_mux_connect(session, tcp_mux_slot, &mut shutdown).await? else {
         return Ok(());
     };
     if tcp_mux_slot_has_sessions(tcp_mux_slot).await {
@@ -833,7 +841,7 @@ async fn connect_tcp_mux_handle_attempts(
                 let mut ended = pool.ended.subscribe();
                 *slot = Some(pool);
                 drop(slot);
-                tcp_mux_ready_notify().notify_waiters();
+                session.mux_ready.notify_waiters();
                 // Transfer the same serialization guard to the bounded fill task.
                 // No connection task has been spawned before the first success.
                 let cfg = cfg.clone();
@@ -999,8 +1007,61 @@ async fn publish_mux_connection(
 /// `socks_ready`: if set, `()` is sent once the remote mux WSS (when enabled) and local listeners are up.
 pub async fn run_local_client(
     opts: LocalClientOptions,
+    shutdown: watch::Receiver<bool>,
+    socks_ready: Option<std::sync::mpsc::Sender<()>>,
+) -> anyhow::Result<()> {
+    run_local_client_inner(opts, shutdown, socks_ready, false, None).await
+}
+
+/// An isolated check: no split bypass, decoys, or active mesh registration.
+pub async fn run_local_client_probe(
+    mut opts: LocalClientOptions,
+    shutdown: watch::Receiver<bool>,
+    socks_ready: Option<std::sync::mpsc::Sender<()>>,
+) -> anyhow::Result<()> {
+    opts.decoy_gets = false;
+    opts.idle_decoy_secs = 0;
+    opts.http_proxy_bind = None;
+    let mesh = match opts.yb_mesh_endpoint.as_deref() {
+        Some(endpoint) => {
+            let endpoint = crate::yb_mesh::parse_endpoint(endpoint)?;
+            let node = Arc::new(crate::yb_mesh::MeshNode::start(
+                crate::yb_mesh::bootstrap_peers(), vec![],
+            ).await?);
+            Some((node, endpoint))
+        }
+        None => None,
+    };
+    let route = mesh.as_ref().map(|(node, endpoint)| crate::yb_mesh::ServerRoute::Mesh {
+        node: node.clone(), endpoint: *endpoint,
+    });
+    let result = run_local_client_inner(opts, shutdown, socks_ready, true, route).await;
+    if let Some((node, _)) = mesh {
+        node.shutdown().await;
+    }
+    result
+}
+
+async fn run_local_client_inner(
+    opts: LocalClientOptions,
+    shutdown: watch::Receiver<bool>,
+    socks_ready: Option<std::sync::mpsc::Sender<()>>,
+    force_tunnel: bool,
+    route_override: Option<crate::yb_mesh::ServerRoute>,
+) -> anyhow::Result<()> {
+    let (_owner, session) = SessionGuardOwner::new(shutdown.clone());
+    let result = run_local_client_session(opts, shutdown, socks_ready, force_tunnel, route_override, session.clone()).await;
+    session.abort_all().await;
+    result
+}
+
+async fn run_local_client_session(
+    opts: LocalClientOptions,
     mut shutdown: watch::Receiver<bool>,
     socks_ready: Option<std::sync::mpsc::Sender<()>>,
+    force_tunnel: bool,
+    route_override: Option<crate::yb_mesh::ServerRoute>,
+    session: SessionGuard,
 ) -> anyhow::Result<()> {
     if opts.insecure_tls {
         info!("TLS: certificate verification disabled (lab only)");
@@ -1070,13 +1131,16 @@ pub async fn run_local_client(
         "local client starting"
     );
 
-    let route = if let Some(endpoint) = opts.yb_mesh_endpoint.as_deref() {
+    let route = if let Some(route) = route_override {
+        route
+    } else if let Some(endpoint) = opts.yb_mesh_endpoint.as_deref() {
         let node = Arc::new(crate::yb_mesh::MeshNode::start(crate::yb_mesh::bootstrap_peers(), vec![]).await?);
         crate::yb_mesh::ServerRoute::mesh(node, endpoint)?
     } else { crate::yb_mesh::ServerRoute::Direct };
 
     let cfg = Arc::new(ClientCfg {
         route,
+        force_tunnel,
         server_host: opts.server_host.clone(),
         server_port: opts.server_port,
         sni: crate::reality::effective_tls_sni(&opts.sni, opts.reality_target.as_deref()),
@@ -1129,8 +1193,6 @@ pub async fn run_local_client(
         pinned_certs_pem: opts.pinned_certs_pem.clone(),
     });
 
-    let (session_owner, session) = SessionGuardOwner::new(shutdown.clone());
-    let _session_owner = session_owner;
 
     if cfg.decoy_gets {
         let ua = cfg
@@ -1302,7 +1364,6 @@ pub async fn run_local_client(
                     info!("local client shutdown");
                     *tcp_mux_slot.lock().await = None;
                     *udp_mux_slot.lock().await = None;
-                    session.abort_all().await;
                     return Ok(());
                 }
             }
@@ -1416,12 +1477,16 @@ fn log_direct_bypass(label: &str) {
 /// When `sni_peek` is true, the SOCKS/HTTP success reply must already have been sent
 /// so the client can send TLS; then peek the first record for SNI on literal IP:443.
 async fn resolve_domain_split_route(
+    cfg: &ClientCfg,
     host: &str,
     port: u16,
     local: &mut TcpStream,
     existing_prefetch: Vec<u8>,
     sni_peek: bool,
 ) -> DomainSplitRoute {
+    if cfg.force_tunnel {
+        return DomainSplitRoute { direct: false, prefetch: existing_prefetch };
+    }
     if crate::domain_route::should_bypass(host) {
         log_direct_bypass(host);
         return DomainSplitRoute {
@@ -1514,19 +1579,19 @@ async fn handle_socks_peer(
     match socks5::socks5_read_command(&mut local, cfg.socks_auth.as_ref()).await? {
         SocksCommand::Connect { host, port } => {
             let bypass =
-                resolve_domain_split_route(&host, port, &mut local, Vec::new(), false).await;
+                resolve_domain_split_route(&cfg, &host, port, &mut local, Vec::new(), false).await;
             if bypass.direct {
                 socks5::socks5_reply_ok(&mut local).await?;
                 return direct_bypass_relay(local, &host, port, &bypass.prefetch).await;
             }
 
-            let needs_sni_peek = crate::domain_route::bypass_domains_active()
+            let needs_sni_peek = !cfg.force_tunnel && crate::domain_route::bypass_domains_active()
                 && port == 443
                 && host.parse::<IpAddr>().is_ok();
             let (split, connect_replied) = if needs_sni_peek {
                 socks5::socks5_reply_ok(&mut local).await?;
                 let split =
-                    resolve_domain_split_route(&host, port, &mut local, Vec::new(), true).await;
+                    resolve_domain_split_route(&cfg, &host, port, &mut local, Vec::new(), true).await;
                 (split, true)
             } else {
                 (
@@ -1805,19 +1870,19 @@ async fn handle_http_peer(
             // `resolve_domain_split_route` starts with the plain `should_bypass(host)`
             // test, then adds the SNI peek for bare-IP CONNECTs (Android full-TUN).
             let bypass =
-                resolve_domain_split_route(&host, port, &mut local, client_prefetch, false).await;
+                resolve_domain_split_route(&cfg, &host, port, &mut local, client_prefetch, false).await;
             if bypass.direct {
                 http_connect::reply_connect_ok(&mut local).await?;
                 return direct_bypass_relay(local, &host, port, &bypass.prefetch).await;
             }
 
-            let needs_sni_peek = crate::domain_route::bypass_domains_active()
+            let needs_sni_peek = !cfg.force_tunnel && crate::domain_route::bypass_domains_active()
                 && port == 443
                 && host.parse::<IpAddr>().is_ok();
             let (split, connect_replied) = if needs_sni_peek {
                 http_connect::reply_connect_ok(&mut local).await?;
                 let split =
-                    resolve_domain_split_route(&host, port, &mut local, bypass.prefetch, true)
+                    resolve_domain_split_route(&cfg, &host, port, &mut local, bypass.prefetch, true)
                         .await;
                 (split, true)
             } else {
@@ -1899,7 +1964,7 @@ async fn handle_http_peer(
             port,
             to_origin,
         }) => {
-            if crate::domain_route::should_bypass(&host) {
+            if !cfg.force_tunnel && crate::domain_route::should_bypass(&host) {
                 return direct_bypass_relay_preface(local, &host, port, to_origin).await;
             }
             if cfg.use_tcp_mux {
@@ -2548,6 +2613,7 @@ mod http_split_bypass_tests {
         .expect("tls");
         Arc::new(ClientCfg {
             route: crate::yb_mesh::ServerRoute::Direct,
+            force_tunnel: false,
             server_host: "127.0.0.1".into(),
             server_port: 1,
             sni: "localhost".into(),
@@ -2599,6 +2665,21 @@ mod http_split_bypass_tests {
             tls_stack: TlsStack::Rustls,
             pinned_certs_pem: None,
         })
+    }
+
+    #[tokio::test]
+    async fn profile_probe_forces_tunnel_even_for_bypassed_target() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (mut stream, _) = accepted.unwrap();
+        let mut cfg = dummy_http_cfg();
+        let normal = resolve_domain_split_route(&cfg, "127.0.0.1", 80, &mut stream, vec![1, 2], false).await;
+        assert!(normal.direct);
+        Arc::make_mut(&mut cfg).force_tunnel = true;
+        let probe = resolve_domain_split_route(&cfg, "127.0.0.1", 80, &mut stream, vec![1, 2], false).await;
+        assert!(!probe.direct);
+        assert_eq!(probe.prefetch, vec![1, 2]);
     }
 
     #[tokio::test]
@@ -2780,14 +2861,29 @@ mod mux_startup_tests {
     }
 
     #[tokio::test]
+    async fn profile_probe_mux_connect_does_not_block_another_client() {
+        let (_stop, shutdown) = watch::channel(false);
+        let active = SessionGuard::new(shutdown.clone());
+        let probe = SessionGuard::new(shutdown.clone());
+        let _active_connect = active.mux_connect_serial.lock().await;
+        let slot: TcpMuxSlot = Arc::new(Mutex::new(None));
+        let mut shutdown = shutdown;
+        let guard = timeout(Duration::from_secs(1), wait_for_mux_connect(&probe, &slot, &mut shutdown))
+            .await.expect("separate client connect must not wait for active client").unwrap();
+        assert!(guard.is_some());
+    }
+
+    #[tokio::test]
     async fn mux_startup_waiter_observes_first_ready_while_fill_holds_serial() {
-        let serial = tcp_mux_connect_serial().lock().await;
         let slot: TcpMuxSlot = Arc::new(Mutex::new(None));
         let (_stop, shutdown) = watch::channel(false);
+        let session = SessionGuard::new(shutdown.clone());
+        let serial = session.mux_connect_serial.clone().lock_owned().await;
+        let task_session = session.clone();
         let task_slot = slot.clone();
         let task = tokio::spawn(async move {
             let mut shutdown = shutdown;
-            wait_for_mux_connect(&task_slot, &mut shutdown)
+            wait_for_mux_connect(&task_session, &task_slot, &mut shutdown)
                 .await
                 .unwrap()
                 .is_none()
@@ -2823,7 +2919,7 @@ mod mux_startup_tests {
             tcp_mux::spawn_tcp_mux_client(ws, None, cfg, slot.clone(), session_rx, &mut tasks);
         *current = Some(TcpMuxSessionPool::from_sessions(vec![connected]));
         drop(current);
-        tcp_mux_ready_notify().notify_waiters();
+        session.mux_ready.notify_waiters();
         let result = timeout(Duration::from_secs(1), task).await;
         for task in tasks {
             task.abort();

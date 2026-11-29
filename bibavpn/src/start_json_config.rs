@@ -192,7 +192,12 @@ pub fn local_client_options_from_json_str(s: &str) -> anyhow::Result<LocalClient
             .context("log_format")?,
         filter: None,
     })?;
-    start_json_into_options(j)
+    start_json_into_options(j, true)
+}
+
+/// Parse a temporary profile check without changing the running client's split routes.
+pub fn local_client_options_from_json_str_for_probe(s: &str) -> anyhow::Result<LocalClientOptions> {
+    start_json_into_options(serde_json::from_str(s)?, false)
 }
 
 /// Подставляет локальные `socks_bind` и опционально `http_proxy` (системный прокси на Windows/macOS).
@@ -221,9 +226,10 @@ pub fn local_client_options_from_json_str_with_binds(
     local_client_options_from_json_str(&s)
 }
 
-fn start_json_into_options(j: StartJson) -> anyhow::Result<LocalClientOptions> {
-    // Install domain split-routing bypass list (empty = disabled).
-    crate::domain_route::set_bypass_domains(&j.split_bypass_domains);
+fn start_json_into_options(j: StartJson, install_split_routes: bool) -> anyhow::Result<LocalClientOptions> {
+    if install_split_routes {
+        crate::domain_route::set_bypass_domains(&j.split_bypass_domains);
+    }
     let invite_uri = j
         .from_invite
         .as_ref()
