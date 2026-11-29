@@ -57,6 +57,8 @@ class BibaVpnService : VpnService() {
     private var tun2socksSession: Tun2socksLifecycle.Session? = null
     /** Java держит свой dup TUN fd; в Go отдаём отдельный dup, чтобы не спорить за ownership с fdsan. */
     private var tunParcelOrphan: ParcelFileDescriptor? = null
+    /** Guarded by tunLock; reuse the live tun2socks credentials during transport recovery. */
+    private var activeSessionJson: String? = null
     private var tunnelWakeLock: PowerManager.WakeLock? = null
 
     /** Старт/стоп Rust JNI: не параллелить с перезапуском после SCREEN_ON. */
@@ -86,12 +88,11 @@ class BibaVpnService : VpnService() {
     /** Синхронизация с [lastPhysicalNetworkForRestart]: не считать сменой сеть при первом известном состоянии. */
     private val networkTrackingLock = Any()
 
-    /**
-     * Последняя **физическая** (не VPN) интернет-сеть. Когда VPN поднят, default network в колбэках часто
-     * — сам VPN без [NetworkCapabilities.NET_CAPABILITY_NOT_VPN]; обрабатывать её нельзя (иначе цикл перезапусков).
-     */
+    /** Last selected physical transport; retained across loss so its WSS sessions get replaced. */
     private var lastPhysicalNetworkForRestart: Network? = null
     private var pendingPhysicalNetworkRestart: Network? = null
+    private var physicalNetworkLost: Boolean = false
+    private val physicalNetworks = LinkedHashMap<Network, NetworkCapabilities>()
 
     /** После смены Wi‑Fi ↔ LTE обновляем underlying network и перезапускаем стек (WSS привязан к старому пути). */
     private val networkRestartHandler = Handler(Looper.getMainLooper())
@@ -99,10 +100,11 @@ class BibaVpnService : VpnService() {
     private val restartLock = Any()
 
     @Volatile
-    private var fullStackRestartInProgress: Boolean = false
+    private var stackRestartInProgress: Boolean = false
 
     @Volatile
-    private var fullStackRestartQueued: Boolean = false
+    private var stackRestartQueued: Boolean = false
+    private var queuedPreservesTunnel: Boolean = true
 
     /** Set on [ACTION_STOP] / [enqueueTeardownWorker]; cleared on user connect. Blocks queued restarts. */
     @Volatile
@@ -110,20 +112,29 @@ class BibaVpnService : VpnService() {
 
     private val physicalNetworkCallback =
         object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                handlePhysicalNetworkSignal("onAvailable", network)
-            }
-
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
-                if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return
-                handlePhysicalNetworkSignal("onCapabilitiesChanged", network)
+                // Store the callback snapshot before selection; querying capabilities inside a
+                // callback can return stale data. Serialize signals and debounce on main.
+                networkRestartHandler.post {
+                    synchronized(networkTrackingLock) {
+                        if (isUsablePhysicalInternet(networkCapabilities)) {
+                            physicalNetworks[network] = networkCapabilities
+                        } else {
+                            physicalNetworks.remove(network)
+                        }
+                    }
+                    refreshPhysicalNetworkSelection()
+                }
             }
 
             override fun onLost(network: Network) {
-                handlePhysicalNetworkSignal("onLost", network)
+                networkRestartHandler.post {
+                    synchronized(networkTrackingLock) { physicalNetworks.remove(network) }
+                    refreshPhysicalNetworkSelection()
+                }
             }
         }
 
@@ -160,7 +171,7 @@ class BibaVpnService : VpnService() {
         }
 
     /**
-     * После сна часто «умирает» внешний WSS; поднимаем стек заново.
+     * После сна восстанавливаем внешний WSS, сохраняя системный VPN и tun2socks.
      * - [Intent.ACTION_SCREEN_ON] без debounce ловит ложные срабатывания (AOD за сотни мс после OFF) — отсекаем короткий интервал.
      * - [Intent.ACTION_USER_PRESENT] — реальная разблокировка; debounce с SCREEN_OFF не применяем (иначе после AOD VPN не восстанавливается).
      */
@@ -182,18 +193,17 @@ class BibaVpnService : VpnService() {
             is UnlockRestartDecision.Skip ->
                 Log.d(
                     TAG,
-                    "${event.name}: skip full restart (decision=${decision.skipReason}; " +
+                    "${event.name}: skip transport restart (decision=${decision.skipReason}; " +
                         "since_screen_off_ms=$sinceScreenOffMs since_last_restart_ms=$sinceLastRestartMs)",
                 )
             UnlockRestartDecision.Restart -> {
                 lastFullStackRestartElapsed = now
                 Log.i(
                     TAG,
-                    "${event.name}: scheduling full stack restart (decision=restart; " +
-                        "since_screen_off_ms=$sinceScreenOffMs since_last_restart_ms=$sinceLastRestartMs; " +
-                        "nativeStop + nativeStart + new TUN + tun2socks)",
+                    "${event.name}: scheduling transport restart (decision=restart; " +
+                        "since_screen_off_ms=$sinceScreenOffMs since_last_restart_ms=$sinceLastRestartMs)",
                 )
-                requestFullStackRestart(event.name, json!!)
+                requestStackRestart(event.name, json!!, preserveTunnel = true)
             }
         }
     }
@@ -237,12 +247,18 @@ class BibaVpnService : VpnService() {
 
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         runCatching {
-            val request =
-                NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    .build()
-            connectivityManager?.registerNetworkCallback(request, physicalNetworkCallback)
+            val cm = connectivityManager
+            // Seed before callback delivery, including when bootstrap starts immediately.
+            for (network in cm?.allNetworks.orEmpty()) {
+                val caps = cm?.getNetworkCapabilities(network) ?: continue
+                if (isUsablePhysicalInternet(caps)) physicalNetworks[network] = caps
+            }
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            cm?.registerNetworkCallback(request, physicalNetworkCallback)
+            Log.i(TAG, "physical network monitor registered (INTERNET|NOT_VPN)")
         }.onFailure { e ->
             Log.w(TAG, "registerNetworkCallback(physical): ${e.message}")
         }
@@ -289,225 +305,188 @@ class BibaVpnService : VpnService() {
                     return@Runnable
                 }
                 lastFullStackRestartElapsed = now
-                Log.i(TAG, "network change: full stack restart (native + TUN + tun2socks)")
-                requestFullStackRestart("network change", json)
+                Log.i(TAG, "network change: transport restart (preserve TUN and tun2socks)")
+                requestStackRestart("network change", json, preserveTunnel = true)
             }
         networkRestartRunnable = r
         networkRestartHandler.postDelayed(r, 1500L)
     }
 
-    /** Сеть для underlying VPN: только не-VPN с INTERNET (при активном VPN [activeNetwork] часто указывает на TUN). */
+    /** Select a physical transport even when activeNetwork / default callbacks expose the VPN. */
     private fun physicalInternetNetwork(cm: ConnectivityManager?): Network? {
-        if (cm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return cm?.activeNetwork
-        cm.activeNetwork?.let { active ->
-            val caps = cm.getNetworkCapabilities(active)
-            if (caps != null && isUsablePhysicalInternet(caps)) return active
-        }
-        var validatedWifi: Network? = null
-        var validatedCellular: Network? = null
-        var validatedOther: Network? = null
-        var fallback: Network? = null
-        for (n in cm.allNetworks) {
-            val caps = cm.getNetworkCapabilities(n) ?: continue
-            if (!isUsablePhysicalInternet(caps)) continue
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+        val active = cm?.activeNetwork
+        return synchronized(networkTrackingLock) {
+            if (active != null && physicalNetworks.containsKey(active)) return@synchronized active
+            var validatedWifi: Network? = null
+            var validatedCellular: Network? = null
+            var validatedOther: Network? = null
+            for ((network, caps) in physicalNetworks) {
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue
                 when {
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && validatedWifi == null -> validatedWifi = n
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && validatedCellular == null -> validatedCellular = n
-                    validatedOther == null -> validatedOther = n
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && validatedWifi == null ->
+                        validatedWifi = network
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && validatedCellular == null ->
+                        validatedCellular = network
+                    validatedOther == null -> validatedOther = network
                 }
-                continue
             }
-            if (fallback == null) fallback = n
+            val current = lastPhysicalNetworkForRestart
+            val currentCaps = physicalNetworks[current]
+            if (current != null && currentCaps != null) {
+                // Validation changes alone must not tear down a live Wi-Fi path. A newly
+                // validated Wi-Fi may replace cellular, as with the previous transport policy.
+                if (currentCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) && validatedWifi != null) {
+                    validatedWifi
+                } else {
+                    current
+                }
+            } else {
+                validatedWifi ?: validatedCellular ?: validatedOther ?: physicalNetworks.keys.firstOrNull()
+            }
         }
-        return validatedWifi ?: validatedCellular ?: validatedOther ?: fallback
+    }
+
+    private fun refreshPhysicalNetworkSelection() {
+        if (!isTunnelActive || stopRequested) return
+        val selected = physicalInternetNetwork(connectivityManager)
+        if (selected != null) {
+            handlePhysicalNetworkSignal(selected)
+            return
+        }
+        synchronized(networkTrackingLock) {
+            if (lastPhysicalNetworkForRestart == null || physicalNetworkLost) return
+            pendingPhysicalNetworkRestart = null
+            physicalNetworkLost = true
+        }
+        networkRestartRunnable?.let { networkRestartHandler.removeCallbacks(it) }
+        networkRestartRunnable = null
+        applyUnderlyingNetworks(emptyArray())
+        Log.i(TAG, "physical network lost: no replacement yet")
     }
 
     private fun isUsablePhysicalInternet(caps: NetworkCapabilities): Boolean =
         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
 
-    private fun shouldPromotePhysicalNetwork(
-        cm: ConnectivityManager,
-        current: Network,
-        candidate: Network,
-    ): Boolean {
-        if (current == candidate) return false
-        val currentCaps = cm.getNetworkCapabilities(current)
-        val candidateCaps = cm.getNetworkCapabilities(candidate) ?: return false
-        if (currentCaps == null || !isUsablePhysicalInternet(currentCaps)) return true
-        val currentValidated = currentCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        val candidateValidated = candidateCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        if (candidateValidated && !currentValidated) return true
-        val currentCellular = currentCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-        val candidateWifi = candidateCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-        return currentCellular && candidateWifi && candidateValidated
-    }
-
-    private fun handlePhysicalNetworkSignal(
-        source: String,
-        network: Network,
-    ) {
-        if (!isTunnelActive) return
-        val cm = connectivityManager ?: return
-        val selected = physicalInternetNetwork(cm)
-        val networkToApply: Network
+    private fun handlePhysicalNetworkSignal(selected: Network) {
+        if (!isTunnelActive || stopRequested) return
         var shouldRestart = false
         synchronized(networkTrackingLock) {
             val current = lastPhysicalNetworkForRestart
-            when {
-                selected == null -> {
-                    if (current == network) {
-                        lastPhysicalNetworkForRestart = null
-                        pendingPhysicalNetworkRestart = null
-                        Log.i(TAG, "$source: lost current physical network and no replacement yet")
-                    }
-                    return
-                }
-                current == null -> {
-                    lastPhysicalNetworkForRestart = selected
-                    pendingPhysicalNetworkRestart = null
-                    networkToApply = selected
-                }
-                current == selected -> {
-                    pendingPhysicalNetworkRestart = null
-                    networkToApply = current
-                }
-                shouldPromotePhysicalNetwork(cm, current, selected) || current == network -> {
-                    lastPhysicalNetworkForRestart = selected
-                    pendingPhysicalNetworkRestart = selected
-                    networkToApply = selected
-                    shouldRestart = true
-                }
-                else -> {
-                    networkToApply = current
-                }
-            }
+            // VALIDATED / metering / signal changes on the same physical network do not move
+            // protected sockets. In particular, do not clear a pending handover restart here.
+            if (current == selected && !physicalNetworkLost) return
+            lastPhysicalNetworkForRestart = selected
+            physicalNetworkLost = false
+            shouldRestart = current != null
+            pendingPhysicalNetworkRestart = if (shouldRestart) selected else null
         }
-        applyUnderlyingNetworks(arrayOf(networkToApply))
+        applyUnderlyingNetworks(arrayOf(selected))
         if (shouldRestart) {
-            Log.i(TAG, "$source: physical network changed -> schedule full restart")
-            scheduleFullRestartAfterNetworkChange(networkToApply)
+            Log.i(TAG, "physical network changed -> schedule transport restart (selected=$selected)")
+            scheduleFullRestartAfterNetworkChange(selected)
         }
     }
 
-    private fun requestFullStackRestart(
+    private fun requestStackRestart(
         reason: String,
         json: String,
+        preserveTunnel: Boolean = false,
     ) {
         val shouldStartNow =
             synchronized(restartLock) {
-                if (fullStackRestartInProgress) {
-                    fullStackRestartQueued = true
+                if (stackRestartInProgress) {
+                    stackRestartQueued = true
+                    queuedPreservesTunnel = queuedPreservesTunnel && preserveTunnel
                     false
                 } else {
-                    fullStackRestartInProgress = true
+                    stackRestartInProgress = true
                     true
                 }
             }
         if (!shouldStartNow) {
-            Log.i(TAG, "$reason: full restart already in progress, queued one follow-up run")
+            Log.i(TAG, "$reason: restart in progress, queued one follow-up run")
             return
         }
-        performFullStackRestart(reason, json)
+        performStackRestart(reason, json, preserveTunnel)
     }
 
-    private fun performFullStackRestart(
-        reason: String,
-        json: String,
-    ) {
+    private fun performStackRestart(reason: String, json: String, preserveTunnel: Boolean) {
         Thread(
             {
                 try {
-                    // configJsonWithSessionSocksAuth may decode an invite through JNI and build
-                    // session SOCKS credentials. Keep it off the caller thread (broadcast receiver /
-                    // main handler / onStartCommand) so the UI looper never waits on JNI or crypto.
-                    val sessionJson = configJsonWithSessionSocksAuth(json)
-                    Log.i(TAG, "$reason: begin full stack restart")
-                    val stopBegin = SystemClock.elapsedRealtime()
-                    val nativeStopMs: Long
-                    val nativeStartMs: Long
-                    val err =
-                        synchronized(tunLock) {
-                            // Consistent order everywhere: tunLock -> nativeLifecycleLock
-                            // (stopTunnelAndNative uses the same order). The reverse order used to
-                            // deadlock when a STOP teardown raced a SCREEN_ON/network restart.
-                            synchronized(nativeLifecycleLock) {
-                                stopTunnelAndNative()
-                                allowScreenOnStackRestart = false
-                                nativeStopMs = SystemClock.elapsedRealtime() - stopBegin
-                                val nativeStartBegin = SystemClock.elapsedRealtime()
-                                val startErr =
-                                    try {
-                                        BibaNative.nativeStart(sessionJson)
-                                    } catch (e: Throwable) {
-                                        Log.e(TAG, "$reason: nativeStart", e)
-                                        e.message ?: e.javaClass.simpleName
-                                    }
-                                nativeStartMs = SystemClock.elapsedRealtime() - nativeStartBegin
-                                startErr
+                    synchronized(tunLock) {
+                        if (stopRequested) return@Thread
+                        val keepTunnel = preserveTunnel && isTunnelActive && activeSessionJson != null
+                        val sessionJson = if (keepTunnel) activeSessionJson!! else configJsonWithSessionSocksAuth(json)
+                        Log.i(TAG, "$reason: begin restart (tun_preserved=$keepTunnel)")
+                        val stopBegin = SystemClock.elapsedRealtime()
+                        val nativeStopMs: Long
+                        val nativeStartMs: Long
+                        val err = synchronized(nativeLifecycleLock) {
+                            if (stopRequested) return@Thread
+                            if (keepTunnel) BibaNative.nativeStop() else stopTunnelAndNative()
+                            allowScreenOnStackRestart = false
+                            nativeStopMs = SystemClock.elapsedRealtime() - stopBegin
+                            if (stopRequested) return@Thread
+                            val nativeStartBegin = SystemClock.elapsedRealtime()
+                            val result = try {
+                                BibaNative.nativeStart(sessionJson)
+                            } catch (e: Throwable) {
+                                Log.e(TAG, "$reason: nativeStart", e)
+                                e.message ?: e.javaClass.simpleName
                             }
+                            nativeStartMs = SystemClock.elapsedRealtime() - nativeStartBegin
+                            result
                         }
-                    if (err != null) {
-                        Log.e(
-                            TAG,
-                            "$reason: nativeStart failed: $err " +
-                                "(nativeStop_ms=$nativeStopMs nativeStart_ms=$nativeStartMs)",
-                        )
+                        if (stopRequested) {
+                            stopTunnelAndNative()
+                            return@Thread
+                        }
+                        if (err != null) {
+                            stopTunnelAndNative()
+                            allowScreenOnStackRestart = true
+                            setLastConnectError(err)
+                            Log.e(TAG, "$reason: nativeStart failed: $err")
+                            return@Thread
+                        }
+                        if (!keepTunnel && !startVpnTunnel(tun2socksProxyFromSessionJson(sessionJson), sessionJson)) {
+                            stopTunnelAndNative()
+                            allowScreenOnStackRestart = true
+                            setLastConnectError("vpn_tunnel_start_failed")
+                            return@Thread
+                        }
+                        if (stopRequested) {
+                            stopTunnelAndNative()
+                            return@Thread
+                        }
+                        clearLastConnectError()
                         allowScreenOnStackRestart = true
-                        // Без этого UI видел лишь «туннель пропал» и не знал почему.
-                        setLastConnectError(err)
-                        mainHandler.post {
-                            setTunnelActive(false)
-                            android.widget.Toast.makeText(
-                                applicationContext,
-                                err,
-                                android.widget.Toast.LENGTH_LONG,
-                            ).show()
-                        }
-                        return@Thread
-                    }
-                    val tunBegin = SystemClock.elapsedRealtime()
-                    val tunOk = startVpnTunnel(tun2socksProxyFromSessionJson(sessionJson))
-                    val tun2socksMs = SystemClock.elapsedRealtime() - tunBegin
-                    Log.i(
-                        TAG,
-                        "$reason: full restart phases " +
-                            "nativeStop_ms=$nativeStopMs nativeStart_ms=$nativeStartMs tun2socks_ms=$tun2socksMs",
-                    )
-                    if (!tunOk) {
-                        setTunnelActive(false)
-                        setLastConnectError("vpn_tunnel_start_failed")
-                        synchronized(nativeLifecycleLock) {
-                            BibaNative.nativeStop()
-                        }
-                        allowScreenOnStackRestart = true
-                        Log.e(TAG, "$reason: startVpnTunnel failed")
+                        Log.i(TAG, "$reason: restart complete nativeStop_ms=$nativeStopMs nativeStart_ms=$nativeStartMs tun_preserved=$keepTunnel")
                     }
                 } catch (e: Throwable) {
                     allowScreenOnStackRestart = true
-                    Log.e(TAG, "$reason: full restart", e)
+                    Log.e(TAG, "$reason: restart", e)
                     setLastConnectError(e.message ?: e.javaClass.simpleName)
                 } finally {
-                    val rerun =
-                        synchronized(restartLock) {
-                            val queued = fullStackRestartQueued
-                            fullStackRestartQueued = false
-                            fullStackRestartInProgress = false
-                            queued
-                        }
+                    val rerun: Boolean
+                    val preserveQueued: Boolean
+                    synchronized(restartLock) {
+                        rerun = stackRestartQueued
+                        preserveQueued = queuedPreservesTunnel
+                        stackRestartQueued = false
+                        queuedPreservesTunnel = true
+                        stackRestartInProgress = false
+                    }
                     if (rerun && !stopRequested) {
                         val latestJson = loadSavedConfigJson()
                         if (!latestJson.isNullOrBlank()) {
-                            Log.i(TAG, "$reason: running queued full restart")
-                            requestFullStackRestart("$reason (queued)", latestJson)
+                            requestStackRestart("$reason (queued)", latestJson, preserveQueued)
                         }
-                    } else if (rerun && stopRequested) {
-                        Log.i(TAG, "$reason: skip queued full restart (stop requested)")
                     }
                 }
             },
-            "biba-full-restart",
+            "biba-stack-restart",
         ).start()
     }
 
@@ -571,7 +550,7 @@ class BibaVpnService : VpnService() {
             }
             if (isTunnelActive) {
                 Log.i(TAG, "ACTION_ENABLE: tunnel up — full stack refresh")
-                requestFullStackRestart("ACTION_ENABLE", json)
+                requestStackRestart("ACTION_ENABLE", json)
                 return START_STICKY
             }
             enqueueBootstrapWorker(json)
@@ -682,7 +661,7 @@ class BibaVpnService : VpnService() {
                             return@Thread
                         }
                         Log.i(TAG, "worker: nativeStart OK — startVpnTunnel")
-                        if (!startVpnTunnel(tun2socksProxyFromSessionJson(sessionJson))) {
+                        if (!startVpnTunnel(tun2socksProxyFromSessionJson(sessionJson), sessionJson)) {
                             Log.e(TAG, "startVpnTunnel returned false — nativeStop + stopSelf")
                             setLastConnectError("vpn_tunnel_start_failed")
                             setTunnelActive(false)
@@ -756,7 +735,7 @@ class BibaVpnService : VpnService() {
     }
 
     /** @param proxyUrl полный URL для tun2socks, например `socks5://user:pass@127.0.0.1:1080`. */
-    private fun startVpnTunnel(proxyUrl: String): Boolean {
+    private fun startVpnTunnel(proxyUrl: String, sessionJson: String): Boolean {
         synchronized(tunLock) {
             stopTun2socksOnly()
             // MTU ниже 1500: запас под Encapsulation (TUN → SOCKS → WSS); иначе фрагментация/чёрные дыры на LTE.
@@ -876,6 +855,7 @@ class BibaVpnService : VpnService() {
             // Publish only from the waiting owner. A timed-out worker cannot revive a later tunnel.
             try {
                 acquireTunnelWakeLock()
+                activeSessionJson = sessionJson
                 setTunnelActive(true)
                 allowScreenOnStackRestart = true
                 mainHandler.post {
@@ -886,6 +866,7 @@ class BibaVpnService : VpnService() {
                     applyUnderlyingNetworks(arrayOf(und))
                     synchronized(networkTrackingLock) {
                         lastPhysicalNetworkForRestart = und
+                        physicalNetworkLost = false
                     }
                 }
             } catch (e: Throwable) {
@@ -1068,8 +1049,10 @@ class BibaVpnService : VpnService() {
 
     private fun stopTun2socksOnly() {
         setTunnelActive(false)
+        activeSessionJson = null
         synchronized(networkTrackingLock) {
             lastPhysicalNetworkForRestart = null
+            physicalNetworkLost = false
             pendingPhysicalNetworkRestart = null
         }
         allowScreenOnStackRestart = false

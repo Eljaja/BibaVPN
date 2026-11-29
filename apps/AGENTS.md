@@ -55,6 +55,28 @@ cd apps/bibavpn-desktop && npm run tauri:android:build
 `package.json` in `bibavpn-desktop` also exposes `android:bootstrap` /
 `android:bootstrap:docker` chaining the init + integrate steps.
 
+The Android VPN layer observes physical `INTERNET` + `NOT_VPN` networks with a
+`NetworkRequest`. Default-network callbacks can expose the VPN itself even when
+the app package is excluded from TUN, so they cannot be the only handover signal.
+Selection uses capability snapshots from physical-network callbacks, retains a
+live current transport, and allows validated Wi-Fi to replace cellular. A lost
+network is removed before choosing its replacement. Repeated capability updates
+for the selected `Network` neither reapply underlying networks nor cancel a
+pending handover restart. A selected-transport change debounces a Rust transport
+restart while preserving TUN, tun2socks, and its session SOCKS credentials. Unlock
+recovery uses the same path. An explicit connection refresh rebuilds the VPN.
+
+For an Android browser “connection lost” report, compare `BibaVpnService` logs
+with `adb shell dumpsys connectivity` while reproducing playback. On a stable
+physical network, playback and capability updates should produce no
+`physical network changed` / `network change: transport restart` logs.
+On Wi-Fi ↔ mobile handover, expect one debounced transport restart, the same VPN
+network identity, and a new underlying physical network. Check DNS and
+fresh HTTPS navigation as well as buffered video. Android's `VALIDATED` result
+must come from its real probes; working buffered playback alone does not prove
+DNS, UDP, or validation-endpoint reachability. The VPN currently routes IPv4 and
+uses IPv4 DNS servers; IPv6 is blocked by the VPN builder's default family policy.
+
 **Build JNI only**
 
 ```powershell
