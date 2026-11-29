@@ -1,0 +1,12 @@
+# Changelog
+
+## Unreleased
+
+- Added **Check all profiles** to Profiles, with Russian and English progress, per-profile results, and a stop action. Profiles are checked sequentially using their saved credentials and transport settings; a working result requires an HTTP 204 response from a connectivity endpoint through an authenticated tunnel. Each attempt allows up to 18 seconds for tunnel startup, 12 seconds for outbound responses, and 3 seconds for cleanup.
+- Profile checks use a temporary authenticated loopback proxy, preserve the selected profile and current VPN, and ignore split bypass rules so a direct connection cannot produce a successful result. Results survive tab navigation and WebView reloads within the app process; editing a profile invalidates its previous result. Configuration edits are blocked until checks and connection cleanup finish.
+- Isolated temporary tunnel setup from the active client's split routing, mesh status, and mux connection synchronization. Client shutdown now waits for tracked connection tasks to stop.
+- Android now tracks physical `INTERNET` + `NOT_VPN` networks even when default-network callbacks expose the VPN itself. Repeated capability updates no longer reapply underlying networks or cancel a pending restart during network handover; losing a transport selects its replacement before restarting the stack.
+- Android network handover and unlock recovery now restart the Rust transport while preserving the system VPN, tun2socks, and session SOCKS credentials. This prevents Chrome from retaining a false offline state after Wi-Fi/mobile transitions; explicit connection refresh still rebuilds the VPN.
+- Simplified Russian and English interface text using no-ai-slop and Hallmark app-screen guidance. Removed redundant instructions, terminal decoration, decorative animation, and an unmeasured download statistic; technical connection options remain under Advanced.
+- Unified interface typography and tokens, improved contrast and keyboard focus, and added native disabled button states. Android reserves system-bar, display-cutout, and keyboard space so headers, navigation, and Save stay visible.
+- Unified desktop, Android, and iOS icon assets under the Tauri master `apps/bibavpn-desktop/src-tauri/icons/icon.png`. `npm run icons --prefix apps/bibavpn-desktop/ui` regenerates every platform with the Tauri CLI. Android integration now copies the entire icon resource set for both local builds and CI APKs.
