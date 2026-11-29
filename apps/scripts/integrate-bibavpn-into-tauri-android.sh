@@ -104,16 +104,12 @@ cp -f "$EXTRAS/jniLibs/README.md" "$GEN/app/src/main/jniLibs/" 2>/dev/null || tr
 # ProGuard: release minify (R8) must keep Tauri/Wry/WebView — без этого вылет NoClassDefFoundError после WebView.
 cp -f "$ROOT/apps/bibavpn-desktop/src-tauri/android-bibavpn-extras/proguard-bibavpn.pro" "$GEN/app/proguard-bibavpn.pro"
 
-# Адаптивные иконки (API 26+) + цвет фона; без mipmap-anydpi-v26 в лаунчере пусто/дефолт.
+# Copy the complete Tauri icon set: adaptive XML, foregrounds, round icons,
+# density-specific launchers, and background color. XML alone retains the
+# generated Android project's default launcher artwork.
 ICNS="$ROOT/apps/bibavpn-desktop/src-tauri/icons/android"
-if [ -d "$ICNS/mipmap-anydpi-v26" ]; then
-  mkdir -p "$GEN/app/src/main/res"
-  cp -fR "$ICNS/mipmap-anydpi-v26" "$GEN/app/src/main/res/"
-fi
-if [ -f "$ICNS/values/ic_launcher_background.xml" ]; then
-  mkdir -p "$GEN/app/src/main/res/values"
-  cp -f "$ICNS/values/ic_launcher_background.xml" "$GEN/app/src/main/res/values/"
-fi
+mkdir -p "$GEN/app/src/main/res"
+cp -fR "$ICNS/." "$GEN/app/src/main/res/"
 
 echo "Готово. JNI: bash apps/scripts/wsl-build-tauri-android-jni.sh"
 echo "Затем: cd apps/bibavpn-desktop && npm run tauri:android:build"
