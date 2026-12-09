@@ -4,7 +4,10 @@
 const MESSAGES = {
   ru: {
     mesh_toggle: "biba://mash",
-    mesh_missing_endpoint: "В ключе этого сервера нет адреса mesh",
+    mesh_swap: "swap-peer",
+    mesh_swap_searching: "Поиск…",
+    mesh_swap_result: "{peer} · {speed} Мбит/с",
+    mesh_swap_error: "Не удалось сменить пир: {error}",
     app_title: "BibaVPN",
     loading: "Загрузка…",
     settings_aria: "Настройки",
@@ -186,7 +189,10 @@ const MESSAGES = {
   },
   en: {
     mesh_toggle: "biba://mash",
-    mesh_missing_endpoint: "This server's invite has no mesh address",
+    mesh_swap: "swap-peer",
+    mesh_swap_searching: "Searching…",
+    mesh_swap_result: "{peer} · {speed} Mbps",
+    mesh_swap_error: "Could not swap peer: {error}",
     app_title: "BibaVPN",
     loading: "Loading…",
     settings_aria: "Settings",

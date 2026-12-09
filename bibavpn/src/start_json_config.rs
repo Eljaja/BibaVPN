@@ -25,6 +25,8 @@ struct StartJson {
     #[serde(default)]
     yb_mesh_endpoint: Option<String>,
     #[serde(default)]
+    yb_mesh_peer: String,
+    #[serde(default)]
     server: String,
     /// Omitted or null: use invite token when `from_invite` is set; otherwise required.
     #[serde(default)]
@@ -773,6 +775,7 @@ fn start_json_into_options(j: StartJson, install_split_routes: bool) -> anyhow::
 
     Ok(LocalClientOptions {
         yb_mesh_endpoint,
+        yb_mesh_peer: j.yb_mesh_peer.trim().to_owned(),
         server_host,
         server_port,
         sni,

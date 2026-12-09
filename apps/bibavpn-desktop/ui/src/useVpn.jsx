@@ -149,6 +149,13 @@ export function useVpn() {
 
   const disconnect = useCallback(() => runBusy("disconnect_cmd"), [runBusy]);
 
+  // Peer trials leave the live tunnel usable, so disconnect must not share their busy lock.
+  const swapPeer = useCallback(async () => {
+    const result = await invoke("swap_mesh_peer");
+    await refresh();
+    return /** @type {import('./vpnTypes').MeshPeerSwapResult} */ (result);
+  }, [refresh]);
+
   const applyInvite = useCallback(() => runSilent("apply_invite_cmd"), [runSilent]);
 
   const refreshFromControlPlane = useCallback(
@@ -172,6 +179,7 @@ export function useVpn() {
     saveCfg,
     connect,
     disconnect,
+    swapPeer,
     applyInvite,
     refreshFromControlPlane,
     clearError,

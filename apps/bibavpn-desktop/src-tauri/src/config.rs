@@ -29,6 +29,7 @@ pub struct PublicTunnelProfile {
     pub server: String,
     pub yb_mesh_enabled: bool,
     pub yb_mesh_endpoint: String,
+    pub yb_mesh_peer: String,
     pub sni: String,
     pub insecure: bool,
     pub max_pad: u8,
@@ -113,6 +114,7 @@ pub fn to_public_profile(p: &TunnelProfile) -> PublicTunnelProfile {
         server: p.server.clone(),
         yb_mesh_enabled: p.yb_mesh_enabled,
         yb_mesh_endpoint: p.yb_mesh_endpoint.clone(),
+        yb_mesh_peer: p.yb_mesh_peer.clone(),
         sni: p.sni.clone(),
         insecure: p.insecure,
         max_pad: p.max_pad,
@@ -255,6 +257,11 @@ pub fn merge_saved_config(
             .unwrap_or(serde_json::Value::Null);
         let stored_profile = stored.profiles.iter().find(|p| p.id == profile.id);
         merge_profile_secrets(stored_profile, profile, &raw);
+        // The selector owns this field; an older settings draft must not undo a completed swap.
+        profile.yb_mesh_peer = stored_profile
+            .filter(|saved| saved.yb_mesh_endpoint == profile.yb_mesh_endpoint)
+            .map(|saved| saved.yb_mesh_peer.clone())
+            .unwrap_or_default();
     }
     Ok(merged)
 }
@@ -269,6 +276,8 @@ pub struct TunnelProfile {
     pub yb_mesh_enabled: bool,
     #[serde(default)]
     pub yb_mesh_endpoint: String,
+    #[serde(default)]
+    pub yb_mesh_peer: String,
     #[serde(default)]
     pub token: String,
     #[serde(default)]
@@ -417,7 +426,11 @@ pub const ANDROID_DEFAULT_SOCKS_BIND: &str = "127.0.0.1:1080";
 /// Copy decoded invite fields into a saved profile (UI + tunnel JSON hints).
 pub fn apply_invite_fields(p: &mut TunnelProfile, inv: &InviteV1) {
     p.server = inv.server.clone();
-    p.yb_mesh_endpoint = inv.yb_mesh.as_ref().map(|m| m.endpoint.clone()).unwrap_or_default();
+    let mesh_endpoint = inv.yb_mesh.as_ref().map(|m| m.endpoint.clone()).unwrap_or_default();
+    if p.yb_mesh_endpoint != mesh_endpoint {
+        p.yb_mesh_peer.clear();
+    }
+    p.yb_mesh_endpoint = mesh_endpoint;
     p.sni = inv.sni.clone();
     p.token = inv.token.clone();
     p.psk = inv.psk.clone().unwrap_or_default();
@@ -542,6 +555,7 @@ impl Default for TunnelProfile {
             server: String::new(),
             yb_mesh_enabled: false,
             yb_mesh_endpoint: String::new(),
+            yb_mesh_peer: String::new(),
             token: String::new(),
             psk: String::new(),
             sni: String::new(),
@@ -712,6 +726,9 @@ impl TunnelProfile {
         o.insert("yb_mesh_enabled".to_string(), json!(self.yb_mesh_enabled));
         if !self.yb_mesh_endpoint.trim().is_empty() {
             o.insert("yb_mesh_endpoint".to_string(), json!(self.yb_mesh_endpoint.trim()));
+        }
+        if !self.yb_mesh_peer.trim().is_empty() {
+            o.insert("yb_mesh_peer".to_string(), json!(self.yb_mesh_peer.trim()));
         }
         if use_invite {
             o.insert("from_invite".to_string(), json!(self.from_invite.trim()));
@@ -1425,6 +1442,28 @@ mod public_snapshot_tests {
         assert_eq!(m.from_invite, "biba://invite-body-secret");
         assert_eq!(m.invite_passphrase, "passphrase-secret");
         assert!(m.pin_cert_pem.contains("SECRET"));
+    }
+
+    #[test]
+    fn saving_older_settings_keeps_new_peer_until_the_exit_changes() {
+        let mut stored = SavedConfig::default();
+        stored.profiles = vec![TunnelProfile {
+            id: "mesh".into(),
+            yb_mesh_endpoint: "[201:db8::1]:8443".into(),
+            yb_mesh_peer: "tls://old.example:443".into(),
+            ..TunnelProfile::default()
+        }];
+        stored.active_profile_id = "mesh".into();
+        let mut draft = serde_json::to_value(to_public_saved_config(&stored)).unwrap();
+        stored.profiles[0].yb_mesh_peer = "tls://fast.example:443".into();
+        draft["profiles"][0]["name"] = json!("Renamed");
+        let merged = merge_saved_config(&stored, &draft).unwrap();
+        assert_eq!(merged.profiles[0].name, "Renamed");
+        assert_eq!(merged.profiles[0].yb_mesh_peer, "tls://fast.example:443");
+
+        draft["profiles"][0]["yb_mesh_endpoint"] = json!("[201:db8::2]:8443");
+        let changed_exit = merge_saved_config(&stored, &draft).unwrap();
+        assert!(changed_exit.profiles[0].yb_mesh_peer.is_empty());
     }
 
     #[test]

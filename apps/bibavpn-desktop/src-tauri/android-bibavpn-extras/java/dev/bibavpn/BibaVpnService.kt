@@ -64,6 +64,32 @@ class BibaVpnService : VpnService() {
     /** Старт/стоп Rust JNI: не параллелить с перезапуском после SCREEN_ON. */
     private val nativeLifecycleLock = Any()
 
+    /** Candidate probing runs in the native VPN runtime; TUN and its SOCKS credentials stay live. */
+    fun swapMeshPeer(endpoint: String): String {
+        fun failure(message: String) = JSONObject().put("ok", false).put("error", message).toString()
+        if (Looper.myLooper() == Looper.getMainLooper()) return failure("Peer selection requires a worker")
+        val (session, restartElapsed) = synchronized(tunLock) {
+            if (stopRequested || !isTunnelActive || stackRestartInProgress) return failure("VPN is not ready")
+            val current = activeSessionJson ?: return failure("VPN is not running")
+            current to lastFullStackRestartElapsed
+        }
+        val reply = BibaNative.nativeSwapPeer(endpoint)
+        val result = JSONObject(reply)
+        if (!result.optBoolean("ok")) return reply
+        synchronized(tunLock) {
+            if (stopRequested || !isTunnelActive || stackRestartInProgress || activeSessionJson !== session ||
+                lastFullStackRestartElapsed != restartElapsed) {
+                return failure("VPN changed during peer selection")
+            }
+            val peer = result.getString("peerUri")
+            activeSessionJson = JSONObject(session).put("yb_mesh_peer", peer).toString()
+            loadSavedConfigJson()?.let { saved ->
+                saveConfig(this, JSONObject(saved).put("yb_mesh_peer", peer).toString())
+            }
+        }
+        return reply
+    }
+
     @Volatile
     private var lastScreenOffElapsed: Long = 0L
 

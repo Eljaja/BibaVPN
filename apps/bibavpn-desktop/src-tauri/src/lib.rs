@@ -7,6 +7,7 @@ mod control_plane_client;
 mod locale;
 mod logging;
 mod profile_checks;
+mod peer_swap;
 mod split_tunnel;
 
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
@@ -191,6 +192,7 @@ struct AppState {
 #[serde(rename_all = "camelCase")]
 struct ClientCapabilities {
     boring_tls_available: bool,
+    mesh_peer_swap_available: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -509,6 +511,7 @@ pub(crate) fn assemble_state_snapshot(
         can_connect,
         capabilities: ClientCapabilities {
             boring_tls_available: cfg!(feature = "boring-tls"),
+            mesh_peer_swap_available: !cfg!(target_os = "ios"),
         },
         vpn_session_uptime_secs,
     }
@@ -2076,6 +2079,11 @@ async fn measure_server_rtt_cmd(state: State<'_, AppState>) -> Result<Option<u32
 }
 
 #[tauri::command]
+async fn swap_mesh_peer(state: State<'_, AppState>, app: AppHandle) -> Result<bibavpn::yb_mesh::MeshPeerSwapResult, String> {
+    peer_swap::run(state.inner().clone(), app).await
+}
+
+#[tauri::command]
 async fn get_state(state: State<'_, AppState>, app: AppHandle) -> Result<StateSnapshot, String> {
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || snapshot_from_state(&app, &state))
@@ -2704,6 +2712,7 @@ pub fn run() -> anyhow::Result<()> {
             get_tunnel_status_cmd,
             get_edit_config,
             measure_server_rtt_cmd,
+            swap_mesh_peer,
             get_profile_checks_cmd,
             check_all_profiles_cmd,
             cancel_profile_checks_cmd,

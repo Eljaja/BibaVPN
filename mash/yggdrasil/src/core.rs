@@ -49,6 +49,7 @@ pub struct Core {
     tun_info: std::sync::Mutex<Option<(String, u64)>>,
     external_ifaces_tx: watch::Sender<Vec<NetworkInterface>>,
     external_ifaces_rx: watch::Receiver<Vec<NetworkInterface>>,
+    background_tasks: std::sync::Mutex<[Option<tokio::task::JoinHandle<()>>; 4]>,
 }
 
 impl Core {
@@ -116,7 +117,7 @@ impl Core {
 
         // Spawn proto sender task
         let inner_clone = inner.clone();
-        tokio::spawn(async move {
+        let proto_sender = tokio::spawn(async move {
             while let Some((addr, msg)) = proto_rx.recv().await {
                 // Prepend TYPE_SESSION_PROTO byte
                 let mut full_msg = Vec::with_capacity(1 + msg.len());
@@ -150,11 +151,12 @@ impl Core {
             tun_info: std::sync::Mutex::new(None),
             external_ifaces_tx,
             external_ifaces_rx,
+            background_tasks: std::sync::Mutex::new([Some(proto_sender), None, None, None]),
         });
 
         // Spawn inbound proto handler task
         let core_clone = core.clone();
-        tokio::spawn(async move {
+        let proto_receiver = tokio::spawn(async move {
             while let Some((from_key, payload)) = proto_in_rx.recv().await {
                 core_clone.handle_inbound_proto(from_key, &payload).await;
             }
@@ -162,9 +164,14 @@ impl Core {
 
         // Spawn TLS certificate renewal task
         let core_clone = core.clone();
-        tokio::spawn(async move {
+        let renewal = tokio::spawn(async move {
             core_clone.tls_renewal_task().await;
         });
+        {
+            let mut tasks = core.background_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks[1] = Some(proto_receiver);
+            tasks[2] = Some(renewal);
+        }
 
         core
     }
@@ -338,6 +345,18 @@ impl Core {
 
     /// Close the core and all links.
     pub async fn close(&self) -> Result<(), ironwood::Error> {
+        let tasks = {
+            let mut tasks = self.background_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *tasks)
+        };
+        for task in tasks.iter().flatten() {
+            task.abort();
+        }
+        for task in tasks.into_iter().flatten() {
+            let _ = task.await;
+        }
+        self.close_multicast().await;
+        self.path_notify_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         {
             let mut links = self.links.lock().await;
             links.close().await;
@@ -360,13 +379,17 @@ impl Core {
         // returning -- which in turn delays the Type=notify readiness signal sent by run_node(). Spawning keeps the node
         // from being held up on startup while a peer resolves.
         let core = self.clone();
-        tokio::spawn(async move {
+        let peers = tokio::spawn(async move {
             for uri in &config.peers {
                 if let Err(e) = core.add_peer(uri).await {
                     tracing::error!("Failed to add peer {}: {}", uri, e);
                 }
             }
         });
+        let mut tasks = self.background_tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = tasks[3].replace(peers) {
+            previous.abort();
+        }
     }
 
     /// Start listening on the given address.
@@ -617,6 +640,36 @@ impl Core {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repeated_close_releases_core_tasks_links_and_path_notify_cycle() {
+        for seed in 1..=4 {
+            let core = Core::new(SigningKey::from_bytes(&[seed; 32]), Config::default());
+            core.init_links().await;
+            core.start().await;
+            let rwc = ReadWriteCloser::new(
+                core.clone(),
+                core.mtu(),
+                #[cfg(feature = "ckr")]
+                None,
+                None,
+            );
+            core.set_path_notify(rwc.clone());
+            let core_ref = Arc::downgrade(&core);
+            let rwc_ref = Arc::downgrade(&rwc);
+            drop(rwc);
+            tokio::time::timeout(std::time::Duration::from_secs(2), core.close())
+                .await.expect("core shutdown stalled").unwrap();
+            drop(core);
+            assert!(core_ref.upgrade().is_none(), "closed trial retained its core");
+            assert!(rwc_ref.upgrade().is_none(), "closed trial retained its IPv6 wrapper");
         }
     }
 }

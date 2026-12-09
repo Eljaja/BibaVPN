@@ -826,6 +826,7 @@ fn options_from_args(args: Args, matches: &clap::ArgMatches) -> anyhow::Result<L
 
     Ok(LocalClientOptions {
         yb_mesh_endpoint,
+        yb_mesh_peer: String::new(),
         server_host,
         server_port,
         sni: sni_owned,

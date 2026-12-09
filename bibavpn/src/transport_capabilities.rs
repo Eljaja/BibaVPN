@@ -222,6 +222,7 @@ mod tests {
     ) -> LocalClientOptions {
         LocalClientOptions {
             yb_mesh_endpoint: None,
+            yb_mesh_peer: String::new(),
             server_host: "example.com".into(),
             server_port: 8443,
             sni: "example.com".into(),

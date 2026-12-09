@@ -9,13 +9,46 @@ use yggdrasil::{core::Core, ipv6rwc::ReadWriteCloser};
 use yggstack::{config, netstack::YggNetstack};
 
 type ActiveMesh = Option<(std::sync::Weak<MeshNode>, SocketAddrV6)>;
-static ACTIVE_MESH: std::sync::OnceLock<std::sync::Mutex<ActiveMesh>> = std::sync::OnceLock::new();
+static ACTIVE_MESH: std::sync::LazyLock<std::sync::Mutex<ActiveMesh>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+static TRIAL_CORES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+
+/// A measured peer selected for the currently running VPN exit.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeshPeerSwapResult {
+    pub peer_uri: String,
+    pub download_mbps: f64,
+}
+
+/// Scan isolated peers and promote the best measured live route.
+/// Trials are sequential, isolated to one entry peer, and use authenticated VPN
+/// streams to download bounded HTTPS payloads from speed.cloudflare.com. The
+/// measurement includes VPN exit egress and test-origin conditions. No useful
+/// faster result leaves the current route intact and returns an error. Success
+/// retains the tested node identity and mux; new local connections use it while
+/// old flows have up to 15 seconds to drain. This does not migrate TCP flows.
+/// The caller must execute on the running client's Tokio runtime and persist
+/// `peer_uri` only after this future succeeds. Stopping VPN cancels the scan.
+pub async fn swap_active_mesh_peer(endpoint: &str) -> anyhow::Result<MeshPeerSwapResult> {
+    crate::local_client::swap_active_mesh_peer(endpoint).await
+}
+
+pub(crate) fn connection_peers(selected: &str) -> Vec<String> {
+    if selected.trim().is_empty() { bootstrap_peers() } else { vec![selected.trim().to_owned()] }
+}
+
+pub(crate) fn register_active(node: &Arc<MeshNode>, endpoint: SocketAddrV6) {
+    *ACTIVE_MESH.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Arc::downgrade(node), endpoint));
+}
 
 /// Measure a new TCP connection over the currently running mesh node.
 pub async fn active_mesh_rtt(endpoint: &str) -> Option<u32> {
     let expected = parse_endpoint(endpoint).ok()?;
     let node = {
-        let active = ACTIVE_MESH.get()?.lock().ok()?;
+        let active = ACTIVE_MESH.lock().ok()?;
         let (node, address) = active.as_ref()?;
         if *address != expected { return None; }
         node.upgrade()?
@@ -56,16 +89,54 @@ pub struct MeshNode {
     pub netstack: Arc<YggNetstack>,
     peer_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     closed: AtomicBool,
+    trial_permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+// Core startup itself has await points before MeshNode can own the netstack.
+// Keep cancellation cleanup and the trial permit alive through that window.
+struct StartingCore {
+    core: Option<Arc<Core>>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for StartingCore {
+    fn drop(&mut self) {
+        if let (Some(core), Ok(runtime)) = (self.core.take(), tokio::runtime::Handle::try_current()) {
+            let permit = self.permit.take();
+            runtime.spawn(async move {
+                let _ = core.close().await;
+                drop(permit);
+            });
+        }
+    }
 }
 
 impl MeshNode {
+    /// Cleanup retains the permit, so cancelling a scan cannot overlap a new
+    /// third trial core with two cores that are still shutting down.
+    pub(crate) async fn start_trial(peer: String) -> anyhow::Result<Self> {
+        let permit = TRIAL_CORES.clone().acquire_owned().await?;
+        let node = Self::start_inner(vec![], vec![], Some(permit)).await?;
+        node.core.add_peer(&peer).await.map_err(anyhow::Error::msg)?;
+        Ok(node)
+    }
+
+    pub(crate) fn promote_trial(&self) {
+        self.trial_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
     pub async fn start(peers: Vec<String>, listen: Vec<String>) -> anyhow::Result<Self> {
+        Self::start_inner(peers, listen, None).await
+    }
+
+    async fn start_inner(peers: Vec<String>, listen: Vec<String>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> anyhow::Result<Self> {
         let mut cfg = config::generate();
         cfg.peers.clear();
         cfg.multicast_interfaces.clear();
         let signing_key = cfg.signing_key().map_err(anyhow::Error::msg)?;
         let address = config::addr_for_key(&signing_key.verifying_key().to_bytes());
         let core = Core::new(signing_key, cfg);
+        let mut startup = StartingCore { core: Some(core.clone()), permit };
         core.init_links().await;
         core.start().await;
         for uri in listen {
@@ -83,7 +154,8 @@ impl MeshNode {
                 }
             }
         });
-        Ok(Self { core, netstack, peer_task: std::sync::Mutex::new(Some(peer_task)), closed: AtomicBool::new(false) })
+        startup.core = None;
+        Ok(Self { core, netstack, peer_task: std::sync::Mutex::new(Some(peer_task)), closed: AtomicBool::new(false), trial_permit: std::sync::Mutex::new(startup.permit.take()) })
     }
 
     pub async fn connected_peers(&self) -> usize {
@@ -91,6 +163,7 @@ impl MeshNode {
     }
 
     pub async fn shutdown(&self) {
+        if self.closed.load(Ordering::Acquire) { return; }
         let peer_task = self.peer_task.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(task) = peer_task {
             task.abort();
@@ -99,6 +172,7 @@ impl MeshNode {
         self.netstack.shutdown().await;
         let _ = self.core.close().await;
         self.closed.store(true, Ordering::Release);
+        self.trial_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -113,9 +187,11 @@ impl Drop for MeshNode {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let core = self.core.clone();
             let netstack = self.netstack.clone();
+            let permit = self.trial_permit.lock().unwrap_or_else(|e| e.into_inner()).take();
             runtime.spawn(async move {
                 netstack.shutdown().await;
                 let _ = core.close().await;
+                drop(permit);
             });
         }
     }
@@ -125,19 +201,27 @@ impl Drop for MeshNode {
 pub enum ServerRoute {
     Direct,
     Mesh { node: Arc<MeshNode>, endpoint: SocketAddrV6 },
+    /// A decoy follows the selected route without retaining a retired mesh node.
+    Shared(Arc<std::sync::RwLock<ServerRoute>>),
 }
 
 impl ServerRoute {
     pub fn mesh(node: Arc<MeshNode>, endpoint: &str) -> anyhow::Result<Self> {
         let endpoint = parse_endpoint(endpoint)?;
-        *ACTIVE_MESH.get_or_init(|| std::sync::Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) = Some((Arc::downgrade(&node), endpoint));
+        register_active(&node, endpoint);
         Ok(Self::Mesh { node, endpoint })
     }
 
     pub async fn connect(&self, host: &str, port: u16) -> io::Result<ServerStream> {
-        match self {
+        // Shared routes are only one level deep; snapshot before awaiting I/O.
+        let route = match self {
+            Self::Shared(route) => route.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            route => route.clone(),
+        };
+        match route {
             Self::Direct => crate::outbound_protect::tcp_connect_host_protected(host, port).await.map(ServerStream::Direct),
-            Self::Mesh { node, endpoint } => node.netstack.dial_tcp((*endpoint).into()).await.map(ServerStream::Mesh),
+            Self::Mesh { node, endpoint } => node.netstack.dial_tcp(endpoint.into()).await.map(ServerStream::Mesh),
+            Self::Shared(_) => Err(io::Error::other("nested shared mesh route")),
         }
     }
 }

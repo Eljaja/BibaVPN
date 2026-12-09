@@ -174,6 +174,7 @@ Full layout for `**apps/`** (desktop, Android, JNI crate, scripts): **[apps/AGEN
 | `bibavpn/src/decoy_traffic.rs`                      | Optional parallel short HTTPS GETs (same TLS profile as the tunnel)                                                |
 | `bibavpn/src/socks5.rs`                             | SOCKS5 frontend (`CONNECT` + `UDP ASSOCIATE` replies)                                                              |
 | `bibavpn/src/local_client.rs`                       | SOCKS dispatch, mux slot, UDP mux, decoy spawn, `LocalClientOptions`                                               |
+| `bibavpn/src/local_client/peer_swap.rs`             | Manual authenticated throughput trials, live mesh generation promotion, bounded connection drainage, and scan cancellation |
 | `bibavpn/src/udp_mux.rs`                            | Client driver + `bridge_ws_udp_mux_server`; multi-addr `resolve_udp_dest`, client **xid** collision handling, optional server `UdpSocketPool` |
 | `bibavpn/src/protocol.rs`                           | Proto-3 sealed opcodes, `UDP_MUX_OPEN`, `UDP_REQ`/`UDP_REP` (`0x05`/`0x06`), ATYP helpers                            |
 | `bibavpn/src/tls_util.rs`, `frame.rs`, `stealth.rs` | Cipher/ALPN + `TlsStack` + record-fragment notes (`tls_util.rs`); `PadMode`; WS upgrade (UA / Sec-CH / `Accept-Language`) |
