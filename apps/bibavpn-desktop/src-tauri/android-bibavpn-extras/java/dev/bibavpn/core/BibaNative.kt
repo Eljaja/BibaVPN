@@ -15,6 +15,10 @@ object BibaNative {
     @JvmStatic
     external fun nativeStop(): String?
 
+    /** Runs on a worker; returns the selected peer and measured download speed as JSON. */
+    @JvmStatic
+    external fun nativeSwapPeer(endpoint: String): String
+
     /** JSON: `{ "ok": true, "server", "token", … }` or `{ "ok": false, "error": "…" }`. */
     @JvmStatic
     external fun nativeDecodeInvite(uri: String, passphrase: String): String

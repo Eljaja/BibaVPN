@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../ThemeContext.jsx";
 import { SEMANTIC, MONO, SANS } from "../theme.js";
-import { t } from "../i18n.js";
+import { getLang, t } from "../i18n.js";
 import { getActiveProfile } from "../profileUtils.js";
 import { startVisiblePolling } from "../visiblePolling.js";
 import { ScreenHeader } from "../ui/primitives.jsx";
@@ -114,7 +114,7 @@ function ConnectStats({ snap }) {
   );
 }
 
-/** @param {{ snap: import('../vpnTypes').StateSnapshot, connectPending: boolean, busy: boolean, cancelable: boolean, reconnecting: boolean, onSettings: () => void, onToggleConnect: () => void, onClearError: () => void }} props */
+/** @param {{ snap: import('../vpnTypes').StateSnapshot, connectPending: boolean, busy: boolean, cancelable: boolean, reconnecting: boolean, onSettings: () => void, onToggleConnect: () => void, onToggleMesh: (enabled: boolean) => void, meshBusy: boolean, meshError: string, onSwapPeer: () => void, swapBusy: boolean, swapError: string, swapResult: import('../vpnTypes').MeshPeerSwapResult | null, onClearError: () => void }} props */
 export function ConnectScreen({
   snap,
   connectPending,
@@ -126,6 +126,10 @@ export function ConnectScreen({
   onToggleMesh,
   meshBusy,
   meshError,
+  onSwapPeer,
+  swapBusy,
+  swapError,
+  swapResult,
   onClearError,
 }) {
   const { theme, accent } = useT();
@@ -142,7 +146,22 @@ export function ConnectScreen({
 
   const profile = getActiveProfile(snap.cfg);
   const meshEnabled = Boolean(profile?.yb_mesh_enabled);
-  const meshDisabled = busy || meshBusy || connectPending || (!profile?.yb_mesh_endpoint && !meshEnabled);
+  const swapAvailable = snap.capabilities?.meshPeerSwapAvailable !== false;
+  const meshDisabled = busy || meshBusy || swapBusy || connectPending || (!profile?.yb_mesh_endpoint && !meshEnabled);
+  const swapDisabled = busy || meshBusy || swapBusy || connectPending ||
+    !snap.connected || snap.phase !== "connected" || !meshEnabled || !swapAvailable;
+  const peerButtonStyle = {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 44,
+    padding: "10px 12px",
+    borderRadius: 4,
+    fontFamily: SANS,
+    fontSize: 14,
+    fontWeight: 500,
+    whiteSpace: "nowrap",
+    transition: "background 160ms ease, color 160ms ease, border-color 160ms ease",
+  };
   const ringColor =
     cs === "connected"
       ? accent.hex
@@ -283,32 +302,52 @@ export function ConnectScreen({
           </button>
         </div>
 
-        <button
-          type="button"
-          aria-pressed={meshEnabled}
-          disabled={meshDisabled}
-          onClick={() => onToggleMesh(!meshEnabled)}
-          style={{
-            alignSelf: "center",
-            minWidth: 112,
-            minHeight: 44,
-            padding: "10px 20px",
-            border: `1px solid ${meshEnabled ? theme.text : theme.line}`,
-            borderRadius: 4,
-            background: meshEnabled ? theme.text : theme.panel,
-            color: meshEnabled ? theme.panel : theme.textDim,
-            fontFamily: SANS,
-            fontSize: 14,
-            fontWeight: 500,
-            cursor: meshDisabled ? "not-allowed" : "pointer",
-            opacity: meshDisabled ? 0.55 : 1,
-            transition: "background 160ms ease, color 160ms ease, border-color 160ms ease",
-          }}
-        >
-          {t("mesh_toggle")}
-        </button>
-        {!profile?.yb_mesh_endpoint && <div style={{ alignSelf: "center", color: theme.textDim, fontFamily: SANS, fontSize: 12 }}>{t("mesh_missing_endpoint")}</div>}
-        {meshError && <div role="alert" style={{ alignSelf: "center", color: SEMANTIC.err, fontFamily: SANS, fontSize: 12 }}>{meshError}</div>}
+        <div style={{ alignSelf: "center", width: "100%", maxWidth: 300, minWidth: 0, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              aria-pressed={meshEnabled}
+              disabled={meshDisabled}
+              onClick={() => onToggleMesh(!meshEnabled)}
+              style={{
+                ...peerButtonStyle,
+                border: `1px solid ${meshEnabled ? theme.text : theme.line}`,
+                background: meshEnabled ? theme.text : theme.panel,
+                color: meshEnabled ? theme.panel : theme.textDim,
+                cursor: meshDisabled ? "not-allowed" : "pointer",
+                opacity: meshDisabled ? 0.55 : 1,
+              }}
+            >
+              {t("mesh_toggle")}
+            </button>
+            <button
+              type="button"
+              disabled={swapDisabled}
+              aria-busy={swapBusy}
+              aria-label={t("mesh_swap")}
+              aria-describedby={swapBusy || swapResult ? "mesh-swap-status" : undefined}
+              onClick={onSwapPeer}
+              style={{
+                ...peerButtonStyle,
+                border: `1px solid ${swapBusy ? theme.text : theme.line}`,
+                background: theme.panel,
+                color: swapDisabled && !swapBusy ? theme.textDim : theme.text,
+                cursor: swapDisabled ? "not-allowed" : "pointer",
+                opacity: swapDisabled && !swapBusy ? 0.55 : 1,
+              }}
+            >
+              {t("mesh_swap")}
+            </button>
+          </div>
+          {meshError && <div role="alert" style={{ color: SEMANTIC.err, fontFamily: SANS, fontSize: 12, overflowWrap: "anywhere" }}>{meshError}</div>}
+          {(swapBusy || swapResult) && <div id="mesh-swap-status" role="status" aria-live="polite" aria-atomic="true" style={{ color: theme.textDim, fontFamily: SANS, fontSize: 12, lineHeight: 1.5, textAlign: "center", overflowWrap: "anywhere" }}>
+            {swapBusy ? t("mesh_swap_searching") : t("mesh_swap_result", {
+              peer: swapResult.peerUri.split("?")[0],
+              speed: new Intl.NumberFormat(getLang(), { maximumFractionDigits: 2 }).format(swapResult.downloadMbps),
+            })}
+          </div>}
+          {swapError && <div role="alert" style={{ color: SEMANTIC.err, fontFamily: SANS, fontSize: 12, lineHeight: 1.5, textAlign: "center", overflowWrap: "anywhere" }}>{t("mesh_swap_error", { error: swapError })}</div>}
+        </div>
 
         <button
           type="button"

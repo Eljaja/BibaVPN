@@ -8,6 +8,9 @@ export type TunnelProfile = {
   token: string;
   psk: string;
   sni: string;
+  yb_mesh_enabled?: boolean;
+  yb_mesh_endpoint?: string;
+  yb_mesh_peer?: string;
   insecure: boolean;
   max_pad: number;
   decoy_max: number;
@@ -99,6 +102,12 @@ export type PublicSavedConfig = {
 
 export type ClientCapabilities = {
   boringTlsAvailable: boolean;
+  meshPeerSwapAvailable?: boolean;
+};
+
+export type MeshPeerSwapResult = {
+  peerUri: string;
+  downloadMbps: number;
 };
 
 export type StateSnapshot = {

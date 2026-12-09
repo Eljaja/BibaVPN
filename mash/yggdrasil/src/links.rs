@@ -1040,16 +1040,20 @@ impl Links {
     pub async fn close(&mut self) {
         if let Some(h) = self.rate_handle.take() {
             h.abort();
+            let _ = h.await;
         }
         for (_, (cancel, handle)) in self.listeners.drain() {
             cancel.cancel();
             handle.abort();
+            let _ = handle.await;
         }
         for (_, entry) in self.peers.drain() {
             entry.cancel.cancel();
             entry.handle.abort();
+            let _ = entry.handle.await;
         }
         self.peer_addrs.clear();
+        self.core.take();
     }
 }
 

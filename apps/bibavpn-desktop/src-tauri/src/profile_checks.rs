@@ -55,6 +55,7 @@ fn checks() -> std::sync::MutexGuard<'static, ProfileChecks> {
 
 /// Call under CONFIG_IO, before any config mutation; check startup takes the same lock.
 pub(crate) fn ensure_idle() -> Result<(), String> {
+    crate::peer_swap::ensure_idle()?;
     if checks().running {
         Err("profile_checks_running".into())
     } else {

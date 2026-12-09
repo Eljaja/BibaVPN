@@ -111,6 +111,9 @@ fn tcp_mux_writer_gone(e: &anyhow::Error) -> bool {
 
 type TcpMuxSlot = TcpMuxClientSlot;
 
+mod peer_swap;
+pub(crate) use peer_swap::swap_active_mesh_peer;
+
 /// Tracks per-session background tasks; abort on VPN shutdown so mux WSS/ping loops stop.
 #[derive(Clone)]
 struct SessionGuard {
@@ -295,6 +298,8 @@ async fn tcp_mux_open_stream_with_retry(
 #[derive(Clone, Debug)]
 pub struct LocalClientOptions {
     pub yb_mesh_endpoint: Option<String>,
+    /// Empty selects the bootstrap pool; otherwise connect through this peer alone.
+    pub yb_mesh_peer: String,
     pub server_host: String,
     pub server_port: u16,
     pub sni: String,
@@ -1026,7 +1031,7 @@ pub async fn run_local_client_probe(
         Some(endpoint) => {
             let endpoint = crate::yb_mesh::parse_endpoint(endpoint)?;
             let node = Arc::new(crate::yb_mesh::MeshNode::start(
-                crate::yb_mesh::bootstrap_peers(), vec![],
+                crate::yb_mesh::connection_peers(&opts.yb_mesh_peer), vec![],
             ).await?);
             Some((node, endpoint))
         }
@@ -1134,11 +1139,11 @@ async fn run_local_client_session(
     let route = if let Some(route) = route_override {
         route
     } else if let Some(endpoint) = opts.yb_mesh_endpoint.as_deref() {
-        let node = Arc::new(crate::yb_mesh::MeshNode::start(crate::yb_mesh::bootstrap_peers(), vec![]).await?);
+        let node = Arc::new(crate::yb_mesh::MeshNode::start(crate::yb_mesh::connection_peers(&opts.yb_mesh_peer), vec![]).await?);
         crate::yb_mesh::ServerRoute::mesh(node, endpoint)?
     } else { crate::yb_mesh::ServerRoute::Direct };
 
-    let cfg = Arc::new(ClientCfg {
+    let mut cfg = Arc::new(ClientCfg {
         route,
         force_tunnel,
         server_host: opts.server_host.clone(),
@@ -1193,6 +1198,7 @@ async fn run_local_client_session(
         pinned_certs_pem: opts.pinned_certs_pem.clone(),
     });
 
+    let decoy_route = Arc::new(std::sync::RwLock::new(cfg.route.clone()));
 
     if cfg.decoy_gets {
         let ua = cfg
@@ -1205,7 +1211,7 @@ async fn run_local_client_session(
             .unwrap_or_else(|| DEFAULT_ACCEPT_LANGUAGE.to_string());
         session.push_task(tokio::spawn(run_decoy_gets_loop(
             DecoyConfig {
-                route: cfg.route.clone(),
+                route: crate::yb_mesh::ServerRoute::Shared(decoy_route.clone()),
                 server_host: cfg.server_host.clone(),
                 server_port: cfg.server_port,
                 sni: cfg.sni.clone(),
@@ -1234,7 +1240,7 @@ async fn run_local_client_session(
                 .clone()
                 .unwrap_or_else(|| DEFAULT_ACCEPT_LANGUAGE.to_string());
             let decoy = DecoyConfig {
-                route: cfg.route.clone(),
+                route: crate::yb_mesh::ServerRoute::Shared(decoy_route.clone()),
                 server_host: cfg.server_host.clone(),
                 server_port: cfg.server_port,
                 sni: cfg.sni.clone(),
@@ -1272,23 +1278,39 @@ async fn run_local_client_session(
         }
     }
 
-    let udp_mux_slot: Arc<Mutex<Option<UdpMuxHandle>>> = Arc::new(Mutex::new(None));
-    let tcp_mux_slot: TcpMuxSlot = Arc::new(Mutex::new(None));
+    let mut generation = peer_swap::Generation::new(cfg.clone(), opts.yb_mesh_peer.clone());
+    let mut udp_mux_slot = generation.udp.clone();
+    let mut tcp_mux_slot = generation.tcp.clone();
 
-    if cfg.use_tcp_mux {
+    if !opts.yb_mesh_peer.is_empty() && opts.yb_mesh_endpoint.is_some() {
+        generation = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => anyhow::bail!("VPN stopped during mesh startup"),
+            result = peer_swap::connect_preferred_or_bootstrap(generation.clone()) => result?,
+        };
+        cfg = generation.cfg.clone();
+        if !force_tunnel {
+            if let crate::yb_mesh::ServerRoute::Mesh { node, endpoint } = &cfg.route {
+                crate::yb_mesh::register_active(node, *endpoint);
+            }
+        }
+        *decoy_route.write().unwrap_or_else(|e| e.into_inner()) = cfg.route.clone();
+        udp_mux_slot = generation.udp.clone();
+        tcp_mux_slot = generation.tcp.clone();
+    } else if cfg.use_tcp_mux {
         info!(
             target: "bibavpn_client",
             server = %cfg.server_host,
             port = cfg.server_port,
             "opening remote multiplexed WSS"
         );
-        connect_tcp_mux_handle_attempts(
-            &cfg,
-            &tcp_mux_slot,
-            STARTUP_MUX_CONNECT_ATTEMPTS,
-            &session,
-        )
-        .await
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => anyhow::bail!("VPN stopped during mesh startup"),
+            result = connect_tcp_mux_handle_attempts(
+                &cfg, &tcp_mux_slot, STARTUP_MUX_CONNECT_ATTEMPTS, &generation.session,
+            ) => result,
+        }
             .with_context(|| {
                 if cfg.pinned_certs_pem.is_some() {
                     "remote tunnel connect failed (verify pin_cert_pem matches the server leaf certificate, SNI, and server reachability)"
@@ -1308,6 +1330,10 @@ async fn run_local_client_session(
         .await
         .with_context(|| format!("bind socks {}", opts.socks_bind))?;
     info!("SOCKS5 on {}", opts.socks_bind);
+    let registration = peer_swap::ActiveClient::new(
+        generation, decoy_route, shutdown.clone(), session.clone(), !force_tunnel,
+    );
+    let router = registration.0.clone();
     if let Some(tx) = socks_ready {
         let _ = tx.send(());
     }
@@ -1317,10 +1343,8 @@ async fn run_local_client_session(
             .await
             .with_context(|| format!("bind http proxy {http_bind}"))?;
         info!("HTTP proxy (CONNECT + http:// forward) on {http_bind}");
-        let cfg_http = cfg.clone();
-        let tcp_mux_http = tcp_mux_slot.clone();
+        let router_http = router.clone();
         let mut shutdown_http = shutdown.clone();
-        let sess_http = session.clone();
         let sess_http_tasks = session.clone();
         static HTTP_ACCEPT_ERR_LOG: crate::log_ratelimit::LogEvery =
             crate::log_ratelimit::LogEvery::new(8, 256);
@@ -1335,9 +1359,10 @@ async fn run_local_client_session(
                     res = http_listener.accept() => {
                         match res {
                             Ok((sock, peer)) => {
-                                let c = cfg_http.clone();
-                                let tms = tcp_mux_http.clone();
-                                let sess = sess_http.clone();
+                                let generation = router_http.snapshot();
+                                let c = generation.cfg.clone();
+                                let tms = generation.tcp.clone();
+                                let sess = generation.session.clone();
                                 let task = tokio::spawn(async move {
                                     if let Err(e) = handle_http_peer(sock, c, tms, sess).await {
                                         error!("http {peer}: {e:#}");
@@ -1370,10 +1395,11 @@ async fn run_local_client_session(
             res = socks_listener.accept() => {
                 match res {
                     Ok((sock, peer)) => {
-                        let c = cfg.clone();
-                        let ums = udp_mux_slot.clone();
-                        let tms = tcp_mux_slot.clone();
-                        let sess = session.clone();
+                        let generation = router.snapshot();
+                        let c = generation.cfg.clone();
+                        let ums = generation.udp.clone();
+                        let tms = generation.tcp.clone();
+                        let sess = generation.session.clone();
                         let task = tokio::spawn(async move {
                             if let Err(e) = handle_socks_peer(sock, c, ums, tms, sess).await {
                                 if socks5::is_benign_handshake_abort(&e) {
@@ -1735,10 +1761,18 @@ async fn run_socks_udp_assoc(
 ) -> anyhow::Result<()> {
     use crate::log_ratelimit::LogEvery;
     static UDP_SRC_DROP: LogEvery = LogEvery::new(4, 512);
+    let mut shutdown = session.shutdown_rx();
+    if *shutdown.borrow() || session.stopped.load(Ordering::SeqCst) {
+        return Ok(());
+    }
 
     let ctrl_peer = ctrl.peer_addr().context("socks ctrl peer_addr")?;
     let handle = {
-        let mut g = mux_slot.lock().await;
+        let mut g = tokio::select! {
+            biased;
+            _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => return Ok(()),
+            slot = mux_slot.lock() => slot,
+        };
         if g.is_none() {
             *g = Some(session.with_tasks(|tasks| {
                 spawn_udp_mux_driver(cfg.udp_mux_config(), session.shutdown_rx(), tasks)
@@ -1765,6 +1799,10 @@ async fn run_socks_udp_assoc(
         while worker_tasks.try_join_next().is_some() {}
         tokio::select! {
             biased;
+            // A peer generation retires independently of the listener task.
+            // Close its control socket so the application can establish a new
+            // association through the promoted generation.
+            _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => break,
             // The UDP association lives only as long as its TCP control connection
             // (RFC 1928). Reading here instead of a detached task guarantees the
             // control socket is dropped (and the peer sees EOF) when this task is
@@ -1791,9 +1829,13 @@ async fn run_socks_udp_assoc(
                 let data = mbuf[..n].to_vec();
                 let udp = udp.clone();
                 let handle = handle.clone();
-                let permit = match workers.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break,
+                let permit = tokio::select! {
+                    biased;
+                    _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => break,
+                    permit = workers.clone().acquire_owned() => match permit {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
                 };
                 worker_tasks.spawn(async move {
                     let _permit = permit;
@@ -2314,6 +2356,7 @@ mod session_shutdown_tests {
     ) -> LocalClientOptions {
         LocalClientOptions {
             yb_mesh_endpoint: None,
+            yb_mesh_peer: String::new(),
             server_host: "127.0.0.1".into(),
             server_port: 1,
             sni: "localhost".into(),
@@ -2604,7 +2647,7 @@ mod http_split_bypass_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
 
-    fn dummy_http_cfg() -> Arc<ClientCfg> {
+    pub(super) fn dummy_http_cfg() -> Arc<ClientCfg> {
         let tls = client_tls_config(&ClientTlsParams {
             insecure: true,
             profile: TlsClientProfile::Default,

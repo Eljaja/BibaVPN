@@ -40,9 +40,15 @@ async fn connect_socks(client: &mut Process, socks_port: u16, destination_port: 
 
 async fn run_mesh_tunnel(no_mux: bool) {
     assert!(!bibavpn::domain_route::should_bypass("127.1"));
-    let peer_port = unused_port();
-    let server_port = unused_port();
-    let socks_port = unused_port();
+    // Reserve ports until their owners bind: otherwise the echo listener can
+    // reuse the server port and the test ends up forwarding plaintext into TLS.
+    let peer_reserved = StdListener::bind("127.0.0.1:0").unwrap();
+    let server_reserved = StdListener::bind("127.0.0.1:0").unwrap();
+    let socks_reserved = StdListener::bind("127.0.0.1:0").unwrap();
+    let peer_port = peer_reserved.local_addr().unwrap().port();
+    let server_port = server_reserved.local_addr().unwrap().port();
+    let socks_port = socks_reserved.local_addr().unwrap().port();
+    drop(peer_reserved);
     let node = bibavpn::yb_mesh::MeshNode::start(vec![], vec![format!("tcp://127.0.0.1:{peer_port}")]).await.unwrap();
     let listener = node.netstack.listen_tcp(18443).unwrap();
     let forward = tokio::spawn(async move {
@@ -63,6 +69,7 @@ async fn run_mesh_tunnel(no_mux: bool) {
         s.read_exact(&mut b).await.unwrap();
         s.write_all(&b).await.unwrap();
     });
+    drop(server_reserved);
     let mut server = start_server(server_port, None);
     timeout(Duration::from_secs(10), async {
         loop {
@@ -72,6 +79,7 @@ async fn run_mesh_tunnel(no_mux: bool) {
         }
     }).await.unwrap();
     let endpoint = format!("[{}]:18443", node.netstack.our_addr);
+    drop(socks_reserved);
     let mut client = start_client(peer_port, &endpoint, socks_port, no_mux);
     timeout(Duration::from_secs(30), async {
         let mut socks = connect_socks(&mut client, socks_port, echo_port).await;

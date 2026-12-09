@@ -306,6 +306,25 @@ pub fn tunnel_is_active(app: &AppHandle) -> Result<bool, String> {
     })
 }
 
+pub fn swap_mesh_peer(app: &AppHandle, endpoint: &str) -> Result<bibavpn::yb_mesh::MeshPeerSwapResult, String> {
+    with_bridge_direct(app, |env, cls| {
+        let endpoint = env.new_string(endpoint).map_err(|e| jni_string_err(env, e))?;
+        let reply = env.call_static_method(
+            cls,
+            "swapMeshPeer",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(endpoint.as_ref())],
+        ).and_then(|v| v.l()).map_err(|e| jni_string_err(env, e));
+        let _ = env.delete_local_ref(endpoint);
+        let reply = take_java_string(env, reply?)?.ok_or_else(|| "No peer selection result".to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&reply).map_err(|e| format!("Peer selection reply: {e}"))?;
+        if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(value.get("error").and_then(|v| v.as_str()).unwrap_or("Peer selection failed").to_string());
+        }
+        serde_json::from_value(value).map_err(|e| format!("Peer selection result: {e}"))
+    })
+}
+
 /// The Tauri library has a separate core instance from libbibavpn_jni.so. Its
 /// temporary check sockets therefore need their own hook, without changing JNI's VPN session.
 pub fn install_profile_check_protection(app: &AppHandle) -> Result<(), String> {

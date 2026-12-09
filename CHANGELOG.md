@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added **swap-peer** beside **biba://mash** on the connection screen for desktop and Android. It compares download throughput through authenticated, isolated mesh routes, promotes a faster tested node without changing the VPN exit, and saves that peer in the profile. Errors and scans without an improvement retain the current route; disconnect cancels scanning.
+- Saved mesh peers are tried alone on startup, with bounded recovery through the standard mesh peer pool if unavailable. Old connections drain for up to fifteen seconds after switching; retired UDP associations close so clients can reconnect. Trial teardown now joins mesh background tasks and releases reference cycles.
+- Removed explanatory copy from the connection screen.
 - Added **Check all profiles** to Profiles, with Russian and English progress, per-profile results, and a stop action. Profiles are checked sequentially using their saved credentials and transport settings; a working result requires an HTTP 204 response from a connectivity endpoint through an authenticated tunnel. Each attempt allows up to 18 seconds for tunnel startup, 12 seconds for outbound responses, and 3 seconds for cleanup.
 - Profile checks use a temporary authenticated loopback proxy, preserve the selected profile and current VPN, and ignore split bypass rules so a direct connection cannot produce a successful result. Results survive tab navigation and WebView reloads within the app process; editing a profile invalidates its previous result. Configuration edits are blocked until checks and connection cleanup finish.
 - Added one-step removal of failed profiles, keeping the connected profile and at least one existing profile. Deleting a working or unchecked profile asks for confirmation by name; failed profiles can be removed directly.

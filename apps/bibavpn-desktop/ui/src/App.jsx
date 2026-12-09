@@ -11,6 +11,7 @@ import { BottomNav } from "./components/BottomNav.jsx";
 import { Btn } from "./ui/primitives.jsx";
 import { t } from "./i18n.js";
 import { SANS } from "./theme.js";
+import { getActiveProfile } from "./profileUtils.js";
 
 function cloneCfg(c) {
   return JSON.parse(JSON.stringify(c));
@@ -22,6 +23,7 @@ function AppInner() {
     busy,
     connect,
     disconnect,
+    swapPeer,
     saveCfg,
     applyInvite,
     refreshFromControlPlane,
@@ -40,6 +42,23 @@ function AppInner() {
   const [importBusy, setImportBusy] = useState(false);
   const [meshBusy, setMeshBusy] = useState(false);
   const [meshError, setMeshError] = useState("");
+  const [swapState, setSwapState] = useState(null);
+  const swapRequestRef = useRef(0);
+  // Persisting the winning peer is part of this operation, not a profile change.
+  const swapContext = JSON.stringify(
+    [snap?.connected, snap?.phase, snap?.cfg?.active_profile_id, getActiveProfile(snap?.cfg)],
+    (key, value) => key === "yb_mesh_peer" ? undefined : value,
+  );
+  const swapContextRef = useRef(swapContext);
+  swapContextRef.current = swapContext;
+  const currentSwap = swapState?.context === swapContext ? swapState : null;
+  const swapBusy = Boolean(currentSwap?.busy);
+
+  useEffect(() => {
+    swapRequestRef.current += 1;
+    setSwapState(null);
+    return () => { swapRequestRef.current += 1; };
+  }, [swapContext]);
   /** В черновике настроек есть несохранённые правки (уход с вкладки без правок не ходит в бэкенд). */
   const [draftDirty, setDraftDirty] = useState(false);
   /**
@@ -209,8 +228,11 @@ function AppInner() {
   async function handleToggleConnect() {
     if (!snap || transitionBusy || checksLocked) return;
     try {
-      if (snap.connected || sessionPending) await disconnect();
-      else await connect();
+      if (snap.connected || sessionPending) {
+        swapRequestRef.current += 1;
+        setSwapState(null);
+        await disconnect();
+      } else await connect();
     } catch (e) {
       console.error(e);
       await refresh();
@@ -218,7 +240,7 @@ function AppInner() {
   }
 
   async function handleToggleMesh(enabled) {
-    if (transitionBusy || meshBusy || sessionPending || checksLocked) return;
+    if (transitionBusy || meshBusy || swapBusy || sessionPending || checksLocked) return;
     setMeshBusy(true);
     setMeshError("");
     try {
@@ -235,6 +257,23 @@ function AppInner() {
       setMeshError(String(e));
     } finally {
       setMeshBusy(false);
+    }
+  }
+
+  async function handleSwapPeer() {
+    const profile = getActiveProfile(snap?.cfg);
+    if (!snap?.connected || snap.phase !== "connected" || !profile?.yb_mesh_enabled ||
+        snap.capabilities?.meshPeerSwapAvailable === false ||
+        transitionBusy || meshBusy || swapBusy || checksLocked) return;
+    const request = ++swapRequestRef.current;
+    const context = swapContext;
+    const isCurrent = () => request === swapRequestRef.current && context === swapContextRef.current;
+    setSwapState({ context, busy: true, error: "", result: null });
+    try {
+      const result = await swapPeer();
+      if (isCurrent()) setSwapState({ context, busy: false, error: "", result });
+    } catch (e) {
+      if (isCurrent()) setSwapState({ context, busy: false, error: String(e), result: null });
     }
   }
 
@@ -323,6 +362,10 @@ function AppInner() {
         onToggleMesh={handleToggleMesh}
         meshBusy={meshBusy}
         meshError={meshError}
+        onSwapPeer={handleSwapPeer}
+        swapBusy={swapBusy}
+        swapError={currentSwap?.error || ""}
+        swapResult={currentSwap?.result || null}
         onClearError={clearError}
       />
     );

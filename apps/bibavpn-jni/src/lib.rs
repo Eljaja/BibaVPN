@@ -24,6 +24,17 @@ static STATE: LazyLock<Mutex<ClientSlotManager>> =
 static RING_ONCE: OnceLock<()> = OnceLock::new();
 static TRACING_ONCE: OnceLock<()> = OnceLock::new();
 
+/// Candidate nodes must be spawned on the VPN runtime so the promoted node survives the JNI call.
+static CLIENT_RUNTIME: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
+
+struct ClientRuntimeRegistration;
+
+impl Drop for ClientRuntimeRegistration {
+    fn drop(&mut self) {
+        CLIENT_RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+}
+
 /// Класс приложения нельзя резолвить через FindClass из потоков, порождённых Rust/tokio — только boot classpath.
 /// Кэшируем GlobalRef при входе с Java-стороны ([`Java_dev_bibavpn_core_BibaNative_nativeStart`]).
 #[cfg(target_os = "android")]
@@ -368,6 +379,8 @@ fn native_start_impl(env: &mut JNIEnv, _class: JClass, config_json: JString) -> 
                 return;
             }
         };
+        *CLIENT_RUNTIME.lock().unwrap_or_else(|p| p.into_inner()) = Some(rt.handle().clone());
+        let _registration = ClientRuntimeRegistration;
         if let Err(e) = rt.block_on(bibavpn::local_client::run_local_client(
             opts,
             shutdown_rx,
@@ -444,6 +457,45 @@ pub extern "system" fn Java_dev_bibavpn_core_BibaNative_nativeStop(
     match catch_unwind(AssertUnwindSafe(|| native_stop_impl(&mut env, class))) {
         Ok(r) => r,
         Err(_) => jni_err(&mut env, PANIC_ERR),
+    }
+}
+
+fn native_swap_peer_impl(env: &mut JNIEnv, endpoint: JString) -> jstring {
+    let endpoint: String = match env.get_string(&endpoint) {
+        Ok(s) => s.into(),
+        Err(e) => return jni_json_err(env, format!("mesh endpoint: {e}")),
+    };
+    let handle = CLIENT_RUNTIME.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let Some(handle) = handle else {
+        return jni_json_err(env, "VPN is not running");
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let task = handle.spawn(async move {
+        let result = bibavpn::yb_mesh::swap_active_mesh_peer(&endpoint).await;
+        let reply = match result {
+            Ok(result) => json!({"ok": true, "peerUri": result.peer_uri, "downloadMbps": result.download_mbps}),
+            Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
+        };
+        let _ = tx.send(reply.to_string());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(150)) {
+        Ok(reply) => jni_err(env, reply),
+        Err(error) => {
+            task.abort();
+            jni_json_err(env, format!("peer selection stopped: {error}"))
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_bibavpn_core_BibaNative_nativeSwapPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+) -> jstring {
+    match catch_unwind(AssertUnwindSafe(|| native_swap_peer_impl(&mut env, endpoint))) {
+        Ok(reply) => reply,
+        Err(_) => jni_json_err(&mut env, PANIC_ERR),
     }
 }
 

@@ -31,6 +31,13 @@ object TauriVpnBridge {
     fun lastConnectError(): String? = BibaVpnService.lastConnectError()
 
     @JvmStatic
+    fun swapMeshPeer(endpoint: String): String {
+        val service = dev.bibavpn.core.VpnProtect.vpn as? BibaVpnService
+            ?: return org.json.JSONObject().put("ok", false).put("error", "VPN is not running").toString()
+        return service.swapMeshPeer(endpoint)
+    }
+
+    @JvmStatic
     fun clearLastConnectError() {
         BibaVpnService.clearLastConnectError()
     }
