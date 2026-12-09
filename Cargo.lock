@@ -470,6 +470,7 @@ dependencies = [
  "anyhow",
  "bibavpn",
  "dirs 5.0.1",
+ "gio",
  "jni",
  "libc",
  "rand 0.8.5",

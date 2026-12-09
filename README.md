@@ -48,6 +48,8 @@ Newly minted invitations use Argon2id (invite format v2). Update clients before 
 | Linux | [Choose a package](https://github.com/Eljaja/BibaVPN/releases/latest) | x86_64 AppImage or `.deb` |
 | Server / CLI | [Quick server setup](#quick-start) · [Build from source](#build-from-source) | Self-hosted Rust binaries |
 
+The Linux desktop client applies and restores GNOME proxy settings through GLib/GSettings. Selected split-tunnel exclusions are written directly, so large lists do not hit the command-line argument size limit.
+
 
 ## Quick start
 

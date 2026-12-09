@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed Linux connection failures with large split-tunnel exclusion lists (`Argument list too long`). Proxy settings are written directly through GLib/GSettings, preserving the selected entries and restoring previous values without passing the list through process arguments.
 - Added **swap-peer** beside **biba://mash** on the connection screen for desktop and Android. It compares download throughput through authenticated, isolated mesh routes, promotes a faster tested node without changing the VPN exit, and saves that peer in the profile. Errors and scans without an improvement retain the current route; disconnect cancels scanning.
 - Saved mesh peers are tried alone on startup, with bounded recovery through the standard mesh peer pool if unavailable. Old connections drain for up to fifteen seconds after switching; retired UDP associations close so clients can reconnect. Trial teardown now joins mesh background tasks and releases reference cycles.
 - Removed explanatory copy from the connection screen.

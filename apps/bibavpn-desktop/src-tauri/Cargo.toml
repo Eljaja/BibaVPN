@@ -55,5 +55,8 @@ windows = { version = "0.61", features = [
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.18"
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
