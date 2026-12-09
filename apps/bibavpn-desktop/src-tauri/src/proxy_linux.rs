@@ -13,6 +13,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use gio::prelude::SettingsExt;
 
 const SCHEMA: &str = "org.gnome.system.proxy";
 const SCHEMA_HTTP: &str = "org.gnome.system.proxy.http";
@@ -93,21 +94,30 @@ fn gsettings_get(schema: &str, key: &str) -> Result<String, String> {
 }
 
 fn gsettings_set(schema: &str, key: &str, value: &str) -> Result<(), String> {
-    let out = Command::new("gsettings")
-        .args(["set", schema, key, value])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("gsettings set {schema} {key}: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let msg = err.trim();
-        return Err(format!(
-            "gsettings set {schema} {key}: {}",
-            if msg.is_empty() { "failed" } else { msg }
-        ));
+    let settings_schema = gio::SettingsSchemaSource::default()
+        .and_then(|source| source.lookup(schema, true))
+        .ok_or_else(|| format!("gsettings schema {schema} is unavailable"))?;
+    let settings = gio::Settings::new_full(
+        &settings_schema,
+        None::<&gio::SettingsBackend>,
+        None,
+    );
+    set_gsettings_value(&settings, key, value)
+        .map_err(|e| format!("gsettings set {schema} {key}: {e}"))
+}
+
+fn set_gsettings_value(settings: &gio::Settings, key: &str, value: &str) -> Result<(), String> {
+    let schema = settings.settings_schema().ok_or("settings schema is unavailable")?;
+    if !schema.has_key(key) {
+        return Err(format!("unknown settings key {key}"));
     }
+    let value_type = schema.key(key).value_type();
+    let value = gio::glib::Variant::parse(Some(value_type.as_ref()), value)
+        .map_err(|e| e.to_string())?;
+    // Keep the entire value out of execve argv: a single Linux argument is
+    // capped at 32 pages (typically 128 KiB), independently of total ARG_MAX.
+    settings.set_value(key, &value).map_err(|e| e.to_string())?;
+    gio::Settings::sync();
     Ok(())
 }
 
@@ -735,6 +745,26 @@ pub fn disable_if_residual_biba_proxy() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_ignore_hosts_preserves_all_entries_and_restores_empty_list() {
+        let schema = gio::SettingsSchemaSource::default()
+            .and_then(|source| source.lookup(SCHEMA, true))
+            .expect("GNOME proxy settings schema");
+        let backend = gio::memory_settings_backend_new();
+        let settings = gio::Settings::new_full(&schema, Some(&backend), None);
+        let hosts: Vec<String> = (0..4096)
+            .map(|i| format!("long-subdomain-{i:05}.bypass.example.test"))
+            .collect();
+        let serialized = format_ignore_hosts_list(&hosts);
+        assert!(serialized.len() > 128 * 1024);
+        set_gsettings_value(&settings, "ignore-hosts", &serialized).unwrap();
+        assert_eq!(settings.value("ignore-hosts").get::<Vec<String>>().unwrap(), hosts);
+        assert!(set_gsettings_value(&settings, "ignore-hosts", "['unterminated]").is_err());
+        assert_eq!(settings.value("ignore-hosts").get::<Vec<String>>().unwrap(), hosts);
+        set_gsettings_value(&settings, "ignore-hosts", "[]").unwrap();
+        assert_eq!(settings.value("ignore-hosts").get::<Vec<String>>().unwrap(), Vec::<String>::new());
+    }
 
     #[test]
     fn normalize_star_domains() {
