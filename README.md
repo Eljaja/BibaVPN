@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>BibaVPN for desktop and Android</strong><br>
-  Route traffic through your own VPS over TLS and WebSocket.
+  Connect to your VPS over TLS and WebSocket, directly or via <code>biba://mash</code>.
 </p>
 
 <p align="center">
