@@ -748,60 +748,51 @@ fn show_main_window(app: &AppHandle) {
 fn show_main_window(_app: &AppHandle) {}
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn probe_local_http_health(http_port: u16) -> bool {
+fn probe_http_status(http_port: u16, request: &[u8], budget: Duration) -> bool {
     use std::io::{Read, Write};
 
-    let addr: SocketAddr = match format!("127.0.0.1:{http_port}").parse() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+    let addr = SocketAddr::from(([127, 0, 0, 1], http_port));
+    let deadline = Instant::now() + budget;
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, budget.min(Duration::from_secs(3))) else {
         return false;
     };
+    if stream.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now()))).is_err()
+        || stream.write_all(request).is_err()
+    {
+        return false;
+    }
+    // Bound the entire status read, even if the proxy dribbles one byte at a time.
+    let mut status = [0; 13];
+    let mut used = 0;
+    while used < status.len() {
+        if stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()))).is_err() {
+            return false;
+        }
+        match stream.read(&mut status[used..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => used += n,
+        }
+    }
+    matches!(&status, b"HTTP/1.1 200 " | b"HTTP/1.0 200 ")
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn probe_local_http_health(http_port: u16) -> bool {
     let req = format!(
         "GET {} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
         bibavpn::http_connect::LOCAL_HEALTH_PATH
     );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 32];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => std::str::from_utf8(&buf[..n])
-            .map(|s| s.contains("200"))
-            .unwrap_or(false),
-        _ => false,
-    }
+    probe_http_status(http_port, req.as_bytes(), Duration::from_secs(2))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn probe_tunnel_end_to_end(http_port: u16) -> bool {
-    use std::io::{Read, Write};
-
-    let addr: SocketAddr = match format!("127.0.0.1:{http_port}").parse() {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let req = concat!(
-        "CONNECT connectivitycheck.gstatic.com:443 HTTP/1.1\r\n",
-        "Host: connectivitycheck.gstatic.com:443\r\n",
-        "Proxy-Connection: keep-alive\r\n\r\n"
-    );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) if n >= 12 => std::str::from_utf8(&buf[..n])
-            .map(|s| s.contains("200"))
-            .unwrap_or(false),
-        _ => false,
-    }
+    // CONNECT is acknowledged only after the exit has opened the destination.
+    probe_http_status(
+        http_port,
+        b"CONNECT connectivitycheck.gstatic.com:443 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com:443\r\n\r\n",
+        Duration::from_secs(8),
+    )
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -809,7 +800,6 @@ fn tunnel_is_healthy(http_port: u16) -> bool {
     probe_local_http_health(http_port) && probe_tunnel_end_to_end(http_port)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 /// Backoff for repeated recovery attempts: 2s → 5s → 10s → 20s → 30s (capped),
 /// on top of the watchdog's own 12 s tick.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1095,69 +1085,26 @@ fn restore_with_retry(backup: &ProxyBackup) -> Result<(), String> {
     Err(last.unwrap_or_else(|| "восстановление прокси не удалось".into()))
 }
 
-/// Восстановление системного прокси и запасная очистка остатков.
+/// Restore only settings from a connection we actually installed.
 /// Долгая блокирующая работа (ретраи с sleep 250/500 мс, реестр Windows /
 /// `networksetup` на macOS) — вызывать только без удержания Mutex состояния.
 /// Возвращает текст ошибки для `last_error`, если что-то не удалось.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn restore_proxy_blocking(backup: Option<ProxyBackup>) -> Option<String> {
-    match backup {
-        Some(backup) => {
-            if let Err(e) = restore_with_retry(&backup) {
-                warn!(target: "bibavpn_desktop", "восстановление системного прокси: {e}");
-                #[cfg(windows)]
-                if let Err(e2) = crate::proxy_win::disable_if_residual_biba_proxy() {
-                    warn!(
-                        target: "bibavpn_desktop",
-                        "прокси: запасное отключение loopback после ошибки restore: {e2}"
-                    );
-                }
-                #[cfg(target_os = "macos")]
-                if let Err(e2) = crate::proxy_mac::disable_biba_proxies_on_services() {
-                    warn!(
-                        target: "bibavpn_desktop",
-                        "прокси: запасное отключение на macOS после ошибки restore: {e2}"
-                    );
-                }
-                #[cfg(target_os = "linux")]
-                if let Err(e2) = crate::proxy_linux::disable_if_residual_biba_proxy() {
-                    warn!(
-                        target: "bibavpn_desktop",
-                        "прокси: запасное отключение loopback на Linux после ошибки restore: {e2}"
-                    );
-                }
-                return Some(format!("Прокси: восстановление: {e}"));
-            }
-            None
+    let backup = backup?;
+    if let Err(e) = restore_with_retry(&backup) {
+        warn!(target: "bibavpn_desktop", "восстановление системного прокси: {e}");
+        #[cfg(windows)]
+        if let Err(e2) = crate::proxy_win::disable_if_residual_biba_proxy() {
+            warn!(target: "bibavpn_desktop", "прокси: запасное отключение loopback после ошибки restore: {e2}");
         }
-        None => {
-            #[cfg(windows)]
-            if let Err(e) = crate::proxy_win::disable_if_residual_biba_proxy() {
-                warn!(
-                    target: "bibavpn_desktop",
-                    "прокси: нет снимка настроек — запасная очистка loopback: {e}"
-                );
-                return Some(format!("Прокси: {e}"));
-            }
-            #[cfg(target_os = "macos")]
-            if let Err(e) = crate::proxy_mac::disable_biba_proxies_on_services() {
-                warn!(
-                    target: "bibavpn_desktop",
-                    "прокси: нет снимка настроек — запасное отключение macOS: {e}"
-                );
-                return Some(format!("Прокси: {e}"));
-            }
-            #[cfg(target_os = "linux")]
-            if let Err(e) = crate::proxy_linux::disable_if_residual_biba_proxy() {
-                warn!(
-                    target: "bibavpn_desktop",
-                    "прокси: нет снимка настроек — запасная очистка loopback Linux: {e}"
-                );
-                return Some(format!("Прокси: {e}"));
-            }
-            None
+        #[cfg(target_os = "macos")]
+        if let Err(e2) = crate::proxy_mac::disable_biba_proxies_on_services() {
+            warn!(target: "bibavpn_desktop", "прокси: запасное отключение на macOS после ошибки restore: {e2}");
         }
+        return Some(format!("Прокси: восстановление: {e}"));
     }
+    None
 }
 
 fn disconnect_inner(state: &AppState, app: &AppHandle, restore_system_proxy: bool) {
@@ -1483,6 +1430,26 @@ mod fd_exhaustion_tests {
 }
 
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+mod proxy_recovery_tests {
+    use super::{probe_http_status, Duration};
+    use std::net::TcpListener;
+
+    #[test]
+    fn silent_listener_cannot_stall_watchdog() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(probe_http_status(port, b"GET / HTTP/1.0\r\n\r\n", Duration::from_millis(100)));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(listener);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(false));
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod recovery_backoff_tests {
     use super::next_recovery_backoff;
     use std::time::Duration;
@@ -1801,7 +1768,11 @@ fn connect_inner(state: &AppState, app: &AppHandle) -> Result<(), String> {
     let proxy_res = apply_proxy(&http_hp, &socks_hp, prior_proxy_override, &split_hosts);
     #[cfg(target_os = "macos")]
     let proxy_res = apply_proxy(&http_hp, &socks_hp, None, &split_hosts, &backup);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    let mut backup = backup;
+    #[cfg(target_os = "linux")]
+    let proxy_res = apply_proxy(&http_hp, &socks_hp, None, &split_hosts, &mut backup);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let proxy_res = apply_proxy(&http_hp, &socks_hp, None, &split_hosts);
     if let Err(e) = proxy_res {
         warn!(target: "bibavpn_desktop", "системный прокси: {e}");

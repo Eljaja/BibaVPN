@@ -27,6 +27,8 @@ fn own_received_frame(blob: Bytes) -> Vec<u8> {
 }
 
 const OPEN_CREDIT: u8 = 0x20;
+// Set on a credit OPEN to request confirmation. Alone, it acknowledges TCP connect.
+const OPEN_CONFIRM: u8 = 0x40;
 const MAX_STREAMS: usize = 256;
 // Logical DATA allowance reserved before OPEN: 64/32/16 streams at 1/2/4 MiB.
 // Each received slice retains at most twice its logical size (see compaction below),
@@ -52,6 +54,8 @@ const MAX_QUEUED_RECORDS: usize = 8192;
 const NEGOTIATION_WAIT: Duration = Duration::from_millis(300);
 const MAX_PEER_WINDOW: u32 = 16 * 1024 * 1024;
 const CAP_MAGIC: &[u8; 4] = b"BFC1";
+// Advertise before the ordinary kind-2 ACK. Older clients ignore unknown kinds.
+const CAP_CONNECT: u8 = 3;
 
 fn capability(kind: u8, local_window: u32) -> Vec<u8> {
     let mut bytes = CAP_MAGIC.to_vec();
@@ -73,12 +77,14 @@ enum Negotiation {
     Pending,
     Legacy,
     Credit(u32),
+    ConfirmedCredit(u32),
 }
 
 struct ReceiveState {
     queue: VecDeque<Bytes>,
     bytes: usize,
     credit: u32,
+    awaiting_confirmation: bool,
     fin: bool,
 }
 
@@ -116,6 +122,7 @@ impl Flow {
                 queue: VecDeque::new(),
                 bytes: 0,
                 credit: local_window,
+                awaiting_confirmation: false,
                 fin: false,
             }),
             receive_ready: Notify::new(),
@@ -132,11 +139,38 @@ impl Flow {
         self.cancelled.send_replace(true);
         let mut state = self.receive.lock().unwrap();
         state.queue.clear();
+        self.receive_ready.notify_one();
+    }
+
+    fn confirm(&self) -> anyhow::Result<()> {
+        let mut state = self.receive.lock().unwrap();
+        if !std::mem::take(&mut state.awaiting_confirmation) {
+            bail!("unexpected mux connect confirmation");
+        }
+        self.receive_ready.notify_one();
+        Ok(())
+    }
+
+    // The bridge only starts after confirmation, so it never competes for this notify.
+    async fn wait_for_confirmation(&self) -> anyhow::Result<()> {
+        loop {
+            let ready = self.receive_ready.notified();
+            if *self.cancelled.borrow() {
+                bail!("mux stream reset before connect confirmation");
+            }
+            if !self.receive.lock().unwrap().awaiting_confirmation {
+                return Ok(());
+            }
+            ready.await;
+        }
     }
 
     fn enqueue(&self, payload: impl Into<Bytes>, fin: bool) -> anyhow::Result<()> {
         let payload = payload.into();
         let mut state = self.receive.lock().unwrap();
+        if state.awaiting_confirmation {
+            bail!("mux DATA or FIN before connect confirmation");
+        }
         if state.fin || *self.cancelled.borrow() {
             bail!("DATA after stream FIN/reset");
         }
@@ -276,17 +310,26 @@ pub(super) struct Endpoint {
 }
 
 /// Own admission until the bridge task has taken over, including cancellation of
-/// an OPEN waiting on output bytes or queue space.
+/// an OPEN waiting on output capacity, remote confirmation or the local reply.
 struct OpenAdmissionGuard<'a> {
     endpoint: &'a Endpoint,
     sid: u32,
-    epoch: Option<u64>,
+    flow: Option<Arc<Flow>>,
+    sent: bool,
 }
 
 impl Drop for OpenAdmissionGuard<'_> {
     fn drop(&mut self) {
-        if let Some(epoch) = self.epoch {
-            self.endpoint.remove(self.sid, epoch);
+        if let Some(flow) = self.flow.take() {
+            if self.endpoint.remove(self.sid, flow.epoch)
+                && self.sent
+                && self
+                    .endpoint
+                    .control(self.sid, MUX_FLAG_RST, Vec::new(), Some(flow))
+                    .is_err()
+            {
+                self.endpoint.shutdown();
+            }
         }
     }
 }
@@ -330,7 +373,7 @@ impl Endpoint {
         }
         let local = self.cfg.mux_window_mib.bytes();
         match state {
-            Negotiation::Credit(peer) => {
+            Negotiation::Credit(peer) | Negotiation::ConfirmedCredit(peer) => {
                 tracing::info!(
                     target: "bibavpn_mux",
                     credit_negotiated = true,
@@ -483,37 +526,56 @@ impl Endpoint {
             .map_err(|_| anyhow::Error::new(MuxWriterStopped))
     }
 
-    async fn peer_window(&self) -> Option<u32> {
+    async fn peer_window(&self, confirm_deadline: Option<Instant>) -> Option<u32> {
         let mut state = self.negotiation.subscribe();
         loop {
             match *state.borrow_and_update() {
-                Negotiation::Credit(window) => return Some(window),
+                Negotiation::Credit(window) | Negotiation::ConfirmedCredit(window) => {
+                    return Some(window);
+                }
                 Negotiation::Legacy => return None,
                 Negotiation::Pending => {}
             }
             tokio::select! {
                 _ = state.changed() => {},
-                _ = tokio::time::sleep_until(self.negotiation_deadline) => {
+                _ = tokio::time::sleep_until(confirm_deadline.unwrap_or(self.negotiation_deadline)) => {
+                    // A slow peer can still advertise confirmation for later streams.
+                    if confirm_deadline.is_some() {
+                        return None;
+                    }
                     self.settle_negotiation_if_pending(Negotiation::Legacy);
                 }
             }
         }
     }
 
-    pub(super) async fn open_stream(
+    pub(super) async fn open_stream<S>(
         self: &Arc<Self>,
-        local: TcpStream,
-        host: String,
+        mut local: S,
+        host: &str,
         port: u16,
-        prefix: Vec<u8>,
-    ) -> Result<(), MuxOpenStreamDropped> {
-        let window = self.peer_window().await;
+        prefix: &mut Vec<u8>,
+        confirmation: Option<(crate::local_client::ConnectReply, Duration)>,
+    ) -> Result<(), MuxOpenStreamDropped<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let confirmation = confirmation.map(|(reply, wait)| (reply, Instant::now() + wait));
+        let window = self.peer_window(confirmation.map(|(_, deadline)| deadline)).await;
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed);
         let prepare = || -> anyhow::Result<_> {
+            if self.closed.load(Ordering::Acquire) || self.output.is_closed() {
+                return Err(MuxWriterStopped.into());
+            }
+            if confirmation.is_some()
+                && (window.is_none() || !matches!(*self.negotiation.borrow(), Negotiation::ConfirmedCredit(_)))
+            {
+                return Err(MuxConfirmationUnsupported.into());
+            }
             if prefix.len() > self.cfg.mux_window_mib.bytes() as usize {
                 bail!("mux uplink prefix too large");
             }
-            let payload = encode_mux_open_target(&host, port)?;
+            let payload = encode_mux_open_target(host, port)?;
             let flow = self.allocate(sid, window)?;
             Ok((payload, flow))
         };
@@ -524,17 +586,40 @@ impl Endpoint {
         let mut admission = OpenAdmissionGuard {
             endpoint: self,
             sid,
-            epoch: Some(flow.epoch),
+            flow: Some(flow.clone()),
+            sent: false,
         };
-        let flags = MUX_FLAG_OPEN | if window.is_some() { OPEN_CREDIT } else { 0 };
-        if let Err(err) = self.send(sid, flags, payload, flow.clone()).await {
+        let mut flags = MUX_FLAG_OPEN | if window.is_some() { OPEN_CREDIT } else { 0 };
+        if confirmation.is_some() {
+            flags |= OPEN_CONFIRM;
+            flow.receive.lock().unwrap().awaiting_confirmation = true;
+        }
+        let open = async {
+            self.send(sid, flags, payload, flow.clone()).await?;
+            admission.sent = true;
+            if confirmation.is_some() {
+                flow.wait_for_confirmation().await?;
+            }
+            Ok(())
+        };
+        let result = if let Some((reply, deadline)) = confirmation {
+            match tokio::time::timeout_at(deadline, open).await {
+                Ok(Ok(())) => reply.success(&mut local).await,
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(anyhow::anyhow!("mux connect confirmation timed out")),
+            }
+        } else {
+            open.await
+        };
+        if let Err(err) = result {
             return Err(MuxOpenStreamDropped { local, err });
         }
         let endpoint = self.clone();
+        let prefix = std::mem::take(prefix);
         tokio::spawn(async move {
             endpoint.bridge(local, sid, flow, prefix).await;
         });
-        admission.epoch = None;
+        admission.flow = None;
         Ok(())
     }
 
@@ -643,7 +728,9 @@ impl Endpoint {
         let payload = payload.into();
         if flags == MUX_FLAG_WIN && sid == 0 {
             if self.client {
-                if let Some(window) = parse_capability(&payload, 2) {
+                if let Some(window) = parse_capability(&payload, CAP_CONNECT) {
+                    self.settle_negotiation_if_pending(Negotiation::ConfirmedCredit(window));
+                } else if let Some(window) = parse_capability(&payload, 2) {
                     self.settle_negotiation_if_pending(Negotiation::Credit(window));
                 }
             } else if let Some(window) = parse_capability(&payload, 1) {
@@ -652,11 +739,23 @@ impl Endpoint {
                 if was_pending {
                     self.on_negotiation_settled(Negotiation::Credit(window));
                 }
-                self.control(0, MUX_FLAG_WIN, capability(2, self.cfg.mux_window_mib.bytes()), None)?;
+                for kind in [CAP_CONNECT, 2] {
+                    self.control(
+                        0,
+                        MUX_FLAG_WIN,
+                        capability(kind, self.cfg.mux_window_mib.bytes()),
+                        None,
+                    )?;
+                }
             }
             return Ok(());
         }
         if flags & MUX_FLAG_OPEN != 0 && !self.client {
+            let confirm = flags & OPEN_CONFIRM != 0;
+            if confirm && flags != (MUX_FLAG_OPEN | OPEN_CREDIT | OPEN_CONFIRM) {
+                self.control(sid, MUX_FLAG_RST, Vec::new(), self.get(sid))?;
+                return Ok(());
+            }
             let window = if flags & OPEN_CREDIT != 0 {
                 match *self.negotiation.borrow() {
                     Negotiation::Credit(window) => Some(window),
@@ -692,6 +791,19 @@ impl Endpoint {
                 match connect {
                     Ok(Ok(socket)) => {
                         let _ = socket.set_nodelay(true);
+                        if confirm {
+                            // Use the DATA queue. A separate control lane could let the
+                            // first bytes from a server-first protocol overtake the ACK.
+                            tokio::select! {
+                                result = endpoint.send(sid, OPEN_CONFIRM, Vec::new(), flow.clone()) => {
+                                    if result.is_err() {
+                                        endpoint.remove(sid, flow.epoch);
+                                        return;
+                                    }
+                                }
+                                _ = cancelled.wait_for(|closed| *closed) => return,
+                            }
+                        }
                         endpoint.bridge(socket, sid, flow, Vec::new()).await;
                     }
                     _ => {
@@ -712,7 +824,8 @@ impl Endpoint {
             | MUX_FLAG_CLOSE
             | MUX_FLAG_RST
             | MUX_FLAG_WIN
-            | OPEN_CREDIT;
+            | OPEN_CREDIT
+            | OPEN_CONFIRM;
         static FLAGS_LOG: crate::log_ratelimit::LogEvery =
             crate::log_ratelimit::LogEvery::new(8, 64);
         if (flags == 0 || flags & !KNOWN != 0) && FLAGS_LOG.should_emit() {
@@ -729,7 +842,13 @@ impl Endpoint {
             self.remove(sid, flow.epoch);
             return Ok(());
         }
-        let result = if flow.negotiated && flags & MUX_FLAG_WIN != 0 && flags != MUX_FLAG_WIN {
+        let result = if flags & OPEN_CONFIRM != 0 {
+            if self.client && flags == OPEN_CONFIRM && payload.is_empty() {
+                flow.confirm()
+            } else {
+                Err(anyhow::anyhow!("invalid mux connect confirmation"))
+            }
+        } else if flow.negotiated && flags & MUX_FLAG_WIN != 0 && flags != MUX_FLAG_WIN {
             Err(anyhow::anyhow!("mixed mux WIN flags"))
         } else if flags == MUX_FLAG_WIN {
             flow.add_credit(&payload)
@@ -962,6 +1081,8 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_client::ConnectReply;
+    use futures_util::FutureExt;
     use tokio::io::DuplexStream;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
@@ -1446,11 +1567,11 @@ mod tests {
         let (sid, flag, request) = recv_record(&mut old).await;
         assert_eq!((sid, flag), (0, MUX_FLAG_WIN));
         assert_eq!(parse_capability(&request, 1), Some(MUX_INITIAL_WINDOW));
-        assert_eq!(client.peer_window().await, None);
+        assert_eq!(client.peer_window(None).await, None);
         send_record(&mut old, 0, MUX_FLAG_WIN, &capability(2, MUX_INITIAL_WINDOW)).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(
-            client.peer_window().await,
+            client.peer_window(None).await,
             None,
             "late ACK never upgrades a fallback session"
         );
@@ -1471,11 +1592,191 @@ mod tests {
         let s = server.clone();
         let ct = tokio::spawn(async move { c.run(a, None, None, Duration::from_secs(1)).await });
         let st = tokio::spawn(async move { s.run(b, None, None, Duration::from_secs(1)).await });
-        assert_eq!(client.peer_window().await, Some(MUX_INITIAL_WINDOW));
+        assert_eq!(client.peer_window(None).await, Some(MUX_INITIAL_WINDOW));
+        assert!(matches!(
+            *client.negotiation.borrow(),
+            Negotiation::ConfirmedCredit(MUX_INITIAL_WINDOW)
+        ));
         client.shutdown();
         server.shutdown();
         let _ = ct.await;
         let _ = st.await;
+    }
+
+    #[tokio::test]
+    async fn old_servers_reject_confirmation_before_open_and_keep_plain_streams() {
+        for state in [Negotiation::Legacy, Negotiation::Credit(MUX_INITIAL_WINDOW)] {
+            let client = endpoint(true);
+            client.negotiation.send_replace(state);
+            let mut output = client.output_rx.lock().unwrap().take().unwrap();
+            let handle = TcpMuxClientHandle {
+                endpoint: client.clone(),
+            };
+            let (_app, local) = tokio::io::duplex(64);
+            let failure = handle
+                .open_confirmed(local, "example.test", 80, &mut vec![], ConnectReply::Http)
+                .await
+                .unwrap_err();
+            assert!(failure.err.is::<MuxConfirmationUnsupported>());
+            assert!(client.streams.lock().unwrap().is_empty());
+            assert!(output.try_recv().is_err());
+            handle
+                .open_stream(failure.local, "example.test".into(), 80, vec![])
+                .await
+                .map_err(|e| e.err)
+                .unwrap();
+            let Output::Record(open) = output.try_recv().unwrap() else {
+                panic!("expected plain OPEN");
+            };
+            let credit = matches!(state, Negotiation::Credit(_));
+            assert_eq!(
+                open.flags,
+                MUX_FLAG_OPEN | if credit { OPEN_CREDIT } else { 0 }
+            );
+            client.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_gates_reply_prefix_and_server_first_data() {
+        for (reply, expected) in [
+            (
+                ConnectReply::Http,
+                &b"HTTP/1.1 200 Connection Established\r\n\r\n"[..],
+            ),
+            (ConnectReply::Socks5, &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0][..]),
+            (ConnectReply::None, &[][..]),
+        ] {
+            let client = endpoint(true);
+            client
+                .negotiation
+                .send_replace(Negotiation::ConfirmedCredit(MUX_INITIAL_WINDOW));
+            let mut output = client.output_rx.lock().unwrap().take().unwrap();
+            let handle = TcpMuxClientHandle {
+                endpoint: client.clone(),
+            };
+            let (mut app, local) = tokio::io::duplex(128);
+            let mut prefix = vec![7];
+            let open = handle.open_confirmed(local, "example.test", 80, &mut prefix, reply);
+            tokio::pin!(open);
+            assert!(open.as_mut().now_or_never().is_none());
+            let Output::Record(record) = output.try_recv().unwrap() else {
+                panic!("expected confirmed OPEN");
+            };
+            assert_eq!(record.flags, MUX_FLAG_OPEN | OPEN_CREDIT | OPEN_CONFIRM);
+            assert!(app.read(&mut [0]).now_or_never().is_none());
+            assert!(output.try_recv().is_err());
+
+            client
+                .dispatch(record.sid, OPEN_CONFIRM, vec![], Duration::ZERO)
+                .await
+                .unwrap();
+            client
+                .dispatch(record.sid, MUX_FLAG_DATA, vec![8], Duration::ZERO)
+                .await
+                .unwrap();
+            open.await.map_err(|e| e.err).unwrap();
+            let mut received = vec![0; expected.len() + 1];
+            timeout(Duration::from_secs(1), app.read_exact(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received, [expected, &[8]].concat());
+            let Output::Record(data) = output.try_recv().unwrap() else {
+                panic!("expected uplink prefix");
+            };
+            assert_eq!((data.flags, data.payload), (MUX_FLAG_DATA, vec![7]));
+            client.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_premature_data_and_timeout_return_unanswered_socket() {
+        for response in [Some(MUX_FLAG_RST), Some(MUX_FLAG_DATA), Some(OPEN_CONFIRM), None] {
+            let client = endpoint(true);
+            client
+                .negotiation
+                .send_replace(Negotiation::ConfirmedCredit(MUX_INITIAL_WINDOW));
+            let mut control = client.control_rx.lock().unwrap().take().unwrap();
+            let (mut app, local) = tokio::io::duplex(64);
+            let wait = if response.is_some() {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(5)
+            };
+            let mut prefix = Vec::new();
+            let open = client.open_stream(
+                local,
+                "example.test",
+                80,
+                &mut prefix,
+                Some((ConnectReply::Http, wait)),
+            );
+            tokio::pin!(open);
+            let mut failure = if let Some(flags) = response {
+                assert!(open.as_mut().now_or_never().is_none());
+                // A confirmation carrying a payload is malformed.
+                client.dispatch(1, flags, vec![1], Duration::ZERO).await.unwrap();
+                open.now_or_never().expect("reset must wake OPEN").unwrap_err()
+            } else {
+                open.await.unwrap_err()
+            };
+            assert!(!failure.err.is::<MuxConfirmationUnsupported>());
+            failure.local.write_all(b"failure").await.unwrap();
+            let mut received = [0; 7];
+            app.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"failure");
+            assert!(client.get(1).is_none());
+            if response != Some(MUX_FLAG_RST) {
+                let Output::Record(reset) = control.try_recv().unwrap() else {
+                    panic!("expected stream reset");
+                };
+                assert_eq!((reset.sid, reset.flags), (1, MUX_FLAG_RST));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn server_confirms_only_requested_successful_connects_before_data() {
+        let (mut peer, ws) = ws_pair().await;
+        let server = endpoint(false);
+        let running = server.clone();
+        let task =
+            tokio::spawn(async move { running.run(ws, None, None, Duration::from_secs(1)).await });
+        send_record(&mut peer, 0, MUX_FLAG_WIN, &capability(1, MUX_INITIAL_WINDOW)).await;
+        for kind in [CAP_CONNECT, 2] {
+            assert_eq!(
+                recv_record(&mut peer).await,
+                (0, MUX_FLAG_WIN, capability(kind, MUX_INITIAL_WINDOW))
+            );
+        }
+        let flags = MUX_FLAG_OPEN | OPEN_CREDIT;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target =
+            encode_mux_open_target("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        for (sid, request) in [(1, flags | OPEN_CONFIRM), (2, flags)] {
+            send_record(&mut peer, sid, request, &target).await;
+            let (mut origin, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            origin.write_all(b"!").await.unwrap();
+            if request & OPEN_CONFIRM != 0 {
+                assert_eq!(recv_record(&mut peer).await, (sid, OPEN_CONFIRM, vec![]));
+            }
+            assert_eq!(recv_record(&mut peer).await, (sid, MUX_FLAG_DATA, vec![b'!']));
+            origin.shutdown().await.unwrap();
+            assert_eq!(recv_record(&mut peer).await, (sid, MUX_FLAG_CLOSE, vec![]));
+        }
+        // Keep the port reserved without listening so no other test can accept it.
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let target =
+            encode_mux_open_target("127.0.0.1", refused.local_addr().unwrap().port()).unwrap();
+        send_record(&mut peer, 3, flags | OPEN_CONFIRM, &target).await;
+        assert_eq!(recv_record(&mut peer).await, (3, MUX_FLAG_RST, vec![]));
+        server.shutdown();
+        let _ = task.await;
     }
 
     #[tokio::test]
@@ -1645,7 +1946,7 @@ mod tests {
             .unwrap();
         let (local, _) = listener.accept().await.unwrap();
         client
-            .open_stream(local, "example.test".into(), 80, Vec::new())
+            .open_stream(local, "example.test", 80, &mut Vec::new(), None)
             .await
             .map_err(|e| e.err)
             .unwrap();
@@ -1736,7 +2037,7 @@ mod tests {
             .unwrap();
         let (local, _) = listener.accept().await.unwrap();
         client
-            .open_stream(local, "127.0.0.1".into(), port, Vec::new())
+            .open_stream(local, "127.0.0.1", port, &mut Vec::new(), None)
             .await
             .map_err(|e| e.err)
             .unwrap();
@@ -1898,7 +2199,7 @@ mod tests {
             let opening = endpoint.clone();
             let task = tokio::spawn(async move {
                 opening
-                    .open_stream(local, "example.test".into(), 80, Vec::new())
+                    .open_stream(local, "example.test", 80, &mut Vec::new(), None)
                     .await
                     .map_err(|e| e.err)
             });
@@ -2064,7 +2365,7 @@ mod tests {
             .unwrap();
         let (_app, local) = local_tcp_pair().await;
         let error = match endpoint
-            .open_stream(local, "example.test".into(), 80, Vec::new())
+            .open_stream(local, "example.test", 80, &mut Vec::new(), None)
             .await
         {
             Err(failure) => failure.err,

@@ -48,7 +48,7 @@ Newly minted invitations use Argon2id (invite format v2). Update clients before 
 | Linux | [Choose a package](https://github.com/Eljaja/BibaVPN/releases/latest) | x86_64 AppImage or `.deb` |
 | Server / CLI | [Quick server setup](#quick-start) · [Build from source](#build-from-source) | Self-hosted Rust binaries |
 
-The Linux desktop client applies and restores GNOME proxy settings through GLib/GSettings. Selected split-tunnel exclusions are written directly, so large lists do not hit the command-line argument size limit.
+The Linux desktop client applies the full split-tunnel list through GNOME GSettings and the local proxy. Each of `NO_PROXY` and `no_proxy` contains up to 16 KiB of complete entries so newly launched applications fit within Linux environment limits. The client updates the session via D-Bus when the systemd user manager is available. Disconnect restores the saved settings and preserves proxy endpoints changed by the user.
 
 
 ## Quick start
@@ -59,8 +59,13 @@ Connect to the VPS as root and run:
 
 ```bash
 git clone https://github.com/eljaja/BibaVPN
+cd BibaVPN
 bash start.sh
 ```
+
+`start.sh` uses `ip` (iproute2) and Python 3 to find a single public address and advertises port 8443. Behind NAT, with several public addresses, or when using a domain or a different external port, specify the reachable endpoint when starting the server. For example, run `BIBA_INVITE_PUBLIC=vpn.example.com:8443 bash start.sh`. Use `[IPv6]:port` for IPv6. If detection is inconclusive, the script stops before generating credentials.
+
+When upgrading an existing deployment, update the server first. A new client uses a dedicated connection per TCP stream with older v3 servers that lack mux confirmation. REALITY needs an updated server to confirm TCP connections.
 
 ### Connect with an invitation
 

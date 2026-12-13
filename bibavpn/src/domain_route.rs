@@ -192,16 +192,18 @@ fn ipv4_is_local_or_private(addr: Ipv4Addr) -> bool {
 /// `example.com` in the list matches `example.com` and `a.b.example.com`, but not
 /// `notexample.com`.
 pub fn matches_bypass(domain: &str, bypass: &[String]) -> bool {
-    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    let d = domain.trim_end_matches('.');
     if d.is_empty() {
         return false;
     }
     bypass.iter().any(|raw| {
-        let b = raw.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-        if b.is_empty() {
+        let b = raw.trim().trim_start_matches("*.").trim_matches('.');
+        if b.is_empty() || d.len() < b.len() {
             return false;
         }
-        d == b || d.ends_with(&format!(".{b}"))
+        let start = d.len() - b.len();
+        (start == 0 || d.as_bytes()[start - 1] == b'.')
+            && d.as_bytes()[start..].eq_ignore_ascii_case(b.as_bytes())
     })
 }
 
@@ -706,6 +708,8 @@ mod tests {
         assert!(matches_bypass("EXAMPLE.COM", &set)); // case-insensitive
         assert!(!matches_bypass("notexample.com", &set));
         assert!(!matches_bypass("example.com.evil.net", &set));
+        assert!(matches_bypass("a.b.example.com", &["*.EXAMPLE.com".into()]));
+        assert!(!matches_bypass("notexample.com", &["*.example.com".into()]));
         assert!(!matches_bypass("", &set));
     }
 

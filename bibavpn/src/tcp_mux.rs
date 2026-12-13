@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
@@ -84,6 +85,11 @@ impl std::error::Error for MuxWriterStopped {}
 #[derive(Debug, thiserror::Error)]
 #[error("mux session admission capacity exhausted")]
 pub struct MuxSessionFull;
+
+/// No OPEN was sent. The caller can use a dedicated tunnel with OPEN_STATUS.
+#[derive(Debug, thiserror::Error)]
+#[error("mux peer does not support TCP connect confirmation")]
+pub(crate) struct MuxConfirmationUnsupported;
 
 pub fn is_mux_open(data: &[u8]) -> bool {
     data == MUX_OPEN_MAGIC
@@ -180,9 +186,9 @@ impl MuxClientConfig {
     }
 }
 
-/// `open_stream` failed before the bridge task was spawned; the socket can be retried.
-pub struct MuxOpenStreamDropped {
-    pub local: TcpStream,
+/// The bridge did not take ownership of the socket. Only retry pre-OPEN failures.
+pub struct MuxOpenStreamDropped<S = TcpStream> {
+    pub local: S,
     pub err: anyhow::Error,
 }
 
@@ -193,15 +199,41 @@ pub struct TcpMuxClientHandle {
 }
 
 impl TcpMuxClientHandle {
-    pub async fn open_stream(
+    pub async fn open_stream<S>(
         &self,
-        local: TcpStream,
+        local: S,
         host: String,
         port: u16,
-        tcp_uplink_prefix: Vec<u8>,
-    ) -> Result<(), MuxOpenStreamDropped> {
+        mut tcp_uplink_prefix: Vec<u8>,
+    ) -> Result<(), MuxOpenStreamDropped<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         self.endpoint
-            .open_stream(local, host, port, tcp_uplink_prefix)
+            .open_stream(local, &host, port, &mut tcp_uplink_prefix, None)
+            .await
+    }
+
+    /// Reply to the local proxy handshake after the peer connects, before either pump starts.
+    pub(crate) async fn open_confirmed<S>(
+        &self,
+        local: S,
+        host: &str,
+        port: u16,
+        prefix: &mut Vec<u8>,
+        reply: crate::local_client::ConnectReply,
+    ) -> Result<(), MuxOpenStreamDropped<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.endpoint
+            .open_stream(
+                local,
+                host,
+                port,
+                prefix,
+                Some((reply, crate::local_client::OPEN_STATUS_WAIT)),
+            )
             .await
     }
 }

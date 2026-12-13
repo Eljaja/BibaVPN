@@ -12,7 +12,10 @@ for arg in "$@"; do
   case "$arg" in
     --mesh) mesh=1 ;;
     --no-mesh) mesh=0 ;;
-    -h|--help) echo 'Usage: bash start.sh [--mesh|--no-mesh]'; exit 0 ;;
+    -h|--help)
+      echo 'Usage: [BIBA_INVITE_PUBLIC=host:port] bash start.sh [--mesh|--no-mesh]'
+      echo 'Defaults to the only public interface address on port 8443 (requires iproute2 and Python 3).'
+      exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -27,7 +30,47 @@ BIBA_MESH_IMAGE="${BIBA_MESH_IMAGE:-eljaja/bibavpn-yb-mesh:latest}"
 export BIBA_SERVER_IMAGE BIBA_MESH_IMAGE
 compose=(docker compose -f docker-compose.yml -f docker-compose.prebuilt.yml)
 
-BIBA_INVITE_PUBLIC="${BIBA_INVITE_PUBLIC:-127.0.0.1:8443}"
+detect_invite_public() {
+  local interfaces
+  interfaces="$(ip -j address show up scope global)" || return 1
+  python3 -c '
+import ipaddress
+import json
+import sys
+
+# Linux scope global includes private LAN, Docker and CGNAT addresses.
+addresses = set()
+for interface in json.load(sys.stdin):
+    if "LOOPBACK" in interface["flags"] or interface.get("operstate") == "DOWN":
+        continue
+    for info in interface.get("addr_info", []):
+        if info["scope"] != "global" or any(info.get(flag) for flag in
+                ("temporary", "deprecated", "tentative", "dadfailed")):
+            continue
+        addr = ipaddress.ip_address(info["local"])
+        if not addr.is_global or addr.is_multicast or addr.is_reserved:
+            continue
+        # Restrict IPv6 to global unicast. Older Python versions also treat
+        # 6to4 and the newer documentation prefix as globally reachable.
+        if addr.version == 6 and (addr not in ipaddress.ip_network("2000::/3") or
+                addr.sixtofour or addr in ipaddress.ip_network("3fff::/20")):
+            continue
+        addresses.add(addr)
+if len(addresses) != 1:
+    sys.exit(1)
+addr = addresses.pop()
+print("[{}]:8443".format(addr) if addr.version == 6 else "{}:8443".format(addr))
+' <<< "$interfaces"
+}
+
+if [[ -z "${BIBA_INVITE_PUBLIC:-}" ]]; then
+  if ! BIBA_INVITE_PUBLIC="$(detect_invite_public)"; then
+    echo 'Could not determine a single public address using iproute2 and Python 3.' >&2
+    echo 'Set BIBA_INVITE_PUBLIC to a reachable host:port or [IPv6]:port, especially behind NAT.' >&2
+    echo "Example: BIBA_INVITE_PUBLIC=vpn.example.com:8443 bash start.sh $*" >&2
+    exit 2
+  fi
+fi
 BIBA_INVITE_SNI="${BIBA_INVITE_SNI:-biba-server}"
 BIBA_MAX_WS_BINARY="${BIBA_MAX_WS_BINARY:-262144}"
 

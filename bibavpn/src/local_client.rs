@@ -95,7 +95,7 @@ async fn tcp_mux_slot_has_sessions(slot: &TcpMuxSlot) -> bool {
 const TCP_MUX_SLOT_RETRIES: u32 = 8;
 /// Fail fast when bringing the tunnel up at VPN connect; per-stream reopen keeps the full ladder.
 const STARTUP_MUX_CONNECT_ATTEMPTS: u32 = 4;
-const OPEN_STATUS_WAIT: Duration = Duration::from_millis(350);
+pub(crate) const OPEN_STATUS_WAIT: Duration = Duration::from_secs(15);
 
 async fn sleep_mux_slot_retry(attempt: u32) {
     let ms = (50u64 * (attempt as u64 + 1)).min(800);
@@ -111,6 +111,9 @@ fn tcp_mux_writer_gone(e: &anyhow::Error) -> bool {
 
 type TcpMuxSlot = TcpMuxClientSlot;
 
+mod proxy;
+pub(crate) use proxy::ConnectReply;
+use proxy::Proxy;
 mod peer_swap;
 pub(crate) use peer_swap::swap_active_mesh_peer;
 
@@ -234,64 +237,6 @@ async fn log_local_accept_error(
     if let Some(d) = backoff {
         tokio::time::sleep(d).await;
     }
-}
-
-async fn tcp_mux_open_stream_with_retry(
-    mut local: TcpStream,
-    host: String,
-    port: u16,
-    tcp_uplink_prefix: Vec<u8>,
-    cfg: Arc<ClientCfg>,
-    tcp_mux_slot: TcpMuxSlot,
-    session: &SessionGuard,
-) -> anyhow::Result<()> {
-    for attempt in 0..TCP_MUX_SLOT_RETRIES {
-        if tcp_mux_slot.lock().await.is_none() {
-            connect_tcp_mux_handle(&cfg, &tcp_mux_slot, session).await?;
-        }
-        let h = {
-            let slot = tcp_mux_slot.lock().await;
-            let Some(pool) = slot.as_ref() else {
-                drop(slot);
-                continue;
-            };
-            pool.pick().await
-        };
-        let Some(h) = h else {
-            tcp_mux::prune_stopped_mux_sessions(&tcp_mux_slot).await;
-            sleep_mux_slot_retry(attempt).await;
-            continue;
-        };
-        match h
-            .open_stream(local, host.clone(), port, tcp_uplink_prefix.clone())
-            .await
-        {
-            Ok(()) => return Ok(()),
-            Err(MuxOpenStreamDropped { local: l, err }) => {
-                if cfg.reality_target.is_none() && err.is::<tcp_mux::MuxSessionFull>() {
-                    // Admission failed before OPEN or local payload consumption. Keep
-                    // the full mux alive and use the existing authenticated v3 path.
-                    static CAPACITY_LOG: crate::log_ratelimit::LogEvery =
-                        crate::log_ratelimit::LogEvery::new(4, 64);
-                    if CAPACITY_LOG.should_emit() {
-                        info!(target: "bibavpn_client", "mux full; opening a dedicated encrypted tunnel");
-                    }
-                    return tunnel_to_biba(l, host, port, cfg, tcp_uplink_prefix).await;
-                }
-                if tcp_mux_writer_gone(&err) {
-                    tcp_mux::prune_stopped_mux_sessions(&tcp_mux_slot).await;
-                    local = l;
-                    if attempt + 1 >= TCP_MUX_SLOT_RETRIES {
-                        return Err(err);
-                    }
-                    sleep_mux_slot_retry(attempt).await;
-                } else {
-                    return Err(err);
-                }
-            }
-        }
-    }
-    Err(anyhow::anyhow!("tcp mux: open stream retries exhausted"))
 }
 
 /// User-facing options (CLI, JSON over JNI, etc.).
@@ -725,6 +670,9 @@ where
                     .open_server_to_client(b.as_ref())
                     .context("decrypt OPEN status")?;
                 let inner = read_padded_frame_into(raw).context("padded OPEN status")?;
+                if inner.is_empty() {
+                    continue;
+                }
                 match classify_open_wait_inner(&inner) {
                     OpenWait::Ok => return Ok(Vec::new()),
                     OpenWait::Err(err) => anyhow::bail!("remote OPEN failed: {err}"),
@@ -740,7 +688,7 @@ where
             }
             Message::Pong(_) => {}
             Message::Close(_) => anyhow::bail!("closed before OPEN result"),
-            other => return Ok(vec![WsBridgePrefetch::Ws(other)]),
+            _ => anyhow::bail!("unexpected WebSocket message before OPEN result"),
         }
     }
 }
@@ -774,15 +722,8 @@ async fn open_legacy_biba_channel(
                 ws.send(Message::Binary(Bytes::from(blob)))
                     .await
                     .context("send OPEN v3")?;
-                let prefetched = match timeout(
-                    OPEN_STATUS_WAIT,
-                    wait_open_status_or_payload(&mut ws, &crypto),
-                )
-                .await
-                {
-                    Ok(res) => res?,
-                    Err(_) => Vec::new(),
-                };
+                let prefetched = timeout(OPEN_STATUS_WAIT, wait_open_status_or_payload(&mut ws, &crypto))
+                    .await.context("timed out waiting for remote OPEN result")??;
                 return Ok((ws, crypto, prefetched));
             }
             Err(e) => {
@@ -795,17 +736,6 @@ async fn open_legacy_biba_channel(
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("tunnel: connect failed")))
-}
-
-async fn ensure_tcp_mux_ready(
-    cfg: &Arc<ClientCfg>,
-    tcp_mux_slot: &TcpMuxSlot,
-    session: &SessionGuard,
-) -> anyhow::Result<()> {
-    if tcp_mux_slot.lock().await.is_none() {
-        connect_tcp_mux_handle(cfg, tcp_mux_slot, session).await?;
-    }
-    Ok(())
 }
 
 async fn connect_tcp_mux_handle(
@@ -1446,47 +1376,6 @@ pub fn parse_ws_header(line: &str) -> anyhow::Result<(String, String)> {
     Ok((k.trim().to_string(), v.trim().to_string()))
 }
 
-/// Split-tunnel bypass: relay a CONNECT straight to the target from the device,
-/// outside the tunnel. On Android the outbound socket is protected via the
-/// installed `outbound_protect` hook, so it does not loop back into the TUN.
-async fn direct_bypass_relay(
-    mut local: TcpStream,
-    host: &str,
-    port: u16,
-    prefetch: &[u8],
-) -> anyhow::Result<()> {
-    let mut remote = crate::outbound_protect::tcp_connect_host_protected(host, port)
-        .await
-        .map_err(|e| anyhow::anyhow!("direct bypass connect {host}:{port}: {e}"))?;
-    let _ = remote.set_nodelay(true);
-    if !prefetch.is_empty() {
-        use tokio::io::AsyncWriteExt;
-        remote
-            .write_all(prefetch)
-            .await
-            .map_err(|e| anyhow::anyhow!("direct bypass preface {host}:{port}: {e}"))?;
-    }
-    tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
-    Ok(())
-}
-
-/// Same relay with an owned preface — used by the plain-HTTP (`http://`) forward
-/// path, which has already consumed the request head it needs to replay.
-async fn direct_bypass_relay_preface(
-    local: TcpStream,
-    host: &str,
-    port: u16,
-    preface: Vec<u8>,
-) -> anyhow::Result<()> {
-    direct_bypass_relay(local, host, port, &preface).await
-}
-
-/// Outcome of domain split routing (DNS map, hostname, or TLS SNI peek).
-struct DomainSplitRoute {
-    direct: bool,
-    prefetch: Vec<u8>,
-}
-
 const TLS_SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const TLS_RECORD_PEEK_MAX: usize = 16_384;
 
@@ -1496,62 +1385,6 @@ fn log_direct_bypass(label: &str) {
         bypass_host = %label,
         "split tunnel: routing connection direct (bypass)"
     );
-}
-
-/// Decide tunnel vs direct for SOCKS/HTTP CONNECT.
-///
-/// When `sni_peek` is true, the SOCKS/HTTP success reply must already have been sent
-/// so the client can send TLS; then peek the first record for SNI on literal IP:443.
-async fn resolve_domain_split_route(
-    cfg: &ClientCfg,
-    host: &str,
-    port: u16,
-    local: &mut TcpStream,
-    existing_prefetch: Vec<u8>,
-    sni_peek: bool,
-) -> DomainSplitRoute {
-    if cfg.force_tunnel {
-        return DomainSplitRoute { direct: false, prefetch: existing_prefetch };
-    }
-    if crate::domain_route::should_bypass(host) {
-        log_direct_bypass(host);
-        return DomainSplitRoute {
-            direct: true,
-            prefetch: existing_prefetch,
-        };
-    }
-    if !sni_peek {
-        return DomainSplitRoute {
-            direct: false,
-            prefetch: existing_prefetch,
-        };
-    }
-    if !crate::domain_route::bypass_domains_active() || port != 443 {
-        return DomainSplitRoute {
-            direct: false,
-            prefetch: existing_prefetch,
-        };
-    }
-    if host.parse::<IpAddr>().is_err() {
-        return DomainSplitRoute {
-            direct: false,
-            prefetch: existing_prefetch,
-        };
-    }
-    let peeked = peek_tls_client_hello_record(local, existing_prefetch).await;
-    if let Some(sni) = crate::domain_route::extract_client_hello_sni(&peeked) {
-        if crate::domain_route::matches_active_bypass(&sni) {
-            log_direct_bypass(&sni);
-            return DomainSplitRoute {
-                direct: true,
-                prefetch: peeked,
-            };
-        }
-    }
-    DomainSplitRoute {
-        direct: false,
-        prefetch: peeked,
-    }
 }
 
 /// Read bytes until the first TLS handshake record is complete (or timeout / error).
@@ -1571,7 +1404,6 @@ async fn peek_tls_client_hello_record(local: &mut TcpStream, prefix: Vec<u8>) ->
             let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
             let total = 5usize.saturating_add(rec_len).min(TLS_RECORD_PEEK_MAX);
             if buf.len() >= total {
-                buf.truncate(total);
                 break;
             }
         }
@@ -1588,7 +1420,6 @@ async fn peek_tls_client_hello_record(local: &mut TcpStream, prefix: Vec<u8>) ->
         }
         buf.extend_from_slice(&scratch[..n]);
         if buf.len() >= TLS_RECORD_PEEK_MAX {
-            buf.truncate(TLS_RECORD_PEEK_MAX);
             break;
         }
     }
@@ -1604,88 +1435,8 @@ async fn handle_socks_peer(
 ) -> anyhow::Result<()> {
     match socks5::socks5_read_command(&mut local, cfg.socks_auth.as_ref()).await? {
         SocksCommand::Connect { host, port } => {
-            let bypass =
-                resolve_domain_split_route(&cfg, &host, port, &mut local, Vec::new(), false).await;
-            if bypass.direct {
-                socks5::socks5_reply_ok(&mut local).await?;
-                return direct_bypass_relay(local, &host, port, &bypass.prefetch).await;
-            }
-
-            let needs_sni_peek = !cfg.force_tunnel && crate::domain_route::bypass_domains_active()
-                && port == 443
-                && host.parse::<IpAddr>().is_ok();
-            let (split, connect_replied) = if needs_sni_peek {
-                socks5::socks5_reply_ok(&mut local).await?;
-                let split =
-                    resolve_domain_split_route(&cfg, &host, port, &mut local, Vec::new(), true).await;
-                (split, true)
-            } else {
-                (
-                    DomainSplitRoute {
-                        direct: false,
-                        prefetch: Vec::new(),
-                    },
-                    false,
-                )
-            };
-            if split.direct {
-                return direct_bypass_relay(local, &host, port, &split.prefetch).await;
-            }
-            if cfg.use_tcp_mux {
-                if let Err(e) = ensure_tcp_mux_ready(&cfg, &tcp_mux_slot, &session).await {
-                    if !connect_replied {
-                        let _ = socks5::socks5_reply_err(&mut local).await;
-                    }
-                    return Err(e);
-                }
-                if !connect_replied {
-                    socks5::socks5_reply_ok(&mut local).await?;
-                }
-                tcp_mux_open_stream_with_retry(
-                    local,
-                    host,
-                    port,
-                    split.prefetch,
-                    cfg,
-                    tcp_mux_slot,
-                    &session,
-                )
-                .await
-            } else {
-                let (ws, crypto, prefetched_ws_messages) =
-                    match open_legacy_biba_channel(&cfg, &host, port).await {
-                        Ok(x) => x,
-                        Err(e) => {
-                            if !connect_replied {
-                                let _ = socks5::socks5_reply_err(&mut local).await;
-                            }
-                            return Err(e);
-                        }
-                    };
-                if !connect_replied {
-                    socks5::socks5_reply_ok(&mut local).await?;
-                }
-                ws_bridge::bridge_ws_tcp_padded(
-                    ws,
-                    prefetched_ws_messages,
-                    local,
-                    split.prefetch,
-                    cfg.max_pad,
-                    cfg.decoy_max,
-                    Some(crypto),
-                    cfg.max_ws_binary,
-                    cfg.ws_ping_secs,
-                    cfg.ws_ping_jitter_percent,
-                    cfg.ws_binary_send_jitter_ms,
-                    cfg.ws_jitter_min_ms,
-                    cfg.ws_jitter_max_ms,
-                    TunnelEnd::Client,
-                    cfg.pad_mode,
-                    cfg.dummy_interval_secs,
-                    ServerWsOutTiming::default(),
-                )
-                .await
-            }
+            Proxy::new(cfg, tcp_mux_slot, session)
+                .connect(local, host, port, Vec::new(), ConnectReply::Socks5).await
         }
         SocksCommand::UdpAssociate { .. } => {
             let ctrl_local_ip = local.local_addr().context("socks local_addr")?.ip();
@@ -1898,135 +1649,22 @@ async fn handle_http_peer(
     tcp_mux_slot: TcpMuxSlot,
     session: SessionGuard,
 ) -> anyhow::Result<()> {
-    if http_connect::try_serve_health_check(&mut local).await? {
-        return Ok(());
-    }
+    use tokio::io::AsyncWriteExt;
+    let proxy = Proxy::new(cfg, tcp_mux_slot, session);
     match http_connect::http_proxy_handshake(&mut local).await {
         Ok(http_connect::HttpProxyHandshake::Connect {
             host,
             port,
             client_prefetch,
         }) => {
-            // Same split-tunnel check as SOCKS CONNECT. Linux system proxy (GSettings /
-            // http_proxy) sends HTTPS here, so skipping this made domain bypass a no-op.
-            // `resolve_domain_split_route` starts with the plain `should_bypass(host)`
-            // test, then adds the SNI peek for bare-IP CONNECTs (Android full-TUN).
-            let bypass =
-                resolve_domain_split_route(&cfg, &host, port, &mut local, client_prefetch, false).await;
-            if bypass.direct {
-                http_connect::reply_connect_ok(&mut local).await?;
-                return direct_bypass_relay(local, &host, port, &bypass.prefetch).await;
-            }
-
-            let needs_sni_peek = !cfg.force_tunnel && crate::domain_route::bypass_domains_active()
-                && port == 443
-                && host.parse::<IpAddr>().is_ok();
-            let (split, connect_replied) = if needs_sni_peek {
-                http_connect::reply_connect_ok(&mut local).await?;
-                let split =
-                    resolve_domain_split_route(&cfg, &host, port, &mut local, bypass.prefetch, true)
-                        .await;
-                (split, true)
-            } else {
-                (
-                    DomainSplitRoute {
-                        direct: false,
-                        prefetch: bypass.prefetch,
-                    },
-                    false,
-                )
-            };
-            if split.direct {
-                return direct_bypass_relay(local, &host, port, &split.prefetch).await;
-            }
-            if cfg.use_tcp_mux {
-                if let Err(e) = ensure_tcp_mux_ready(&cfg, &tcp_mux_slot, &session).await {
-                    if !connect_replied {
-                        let _ =
-                            http_connect::reply_connect_error(&mut local, 502, "Bad Gateway").await;
-                    }
-                    return Err(e);
-                }
-                if !connect_replied {
-                    http_connect::reply_connect_ok(&mut local).await?;
-                }
-                tcp_mux_open_stream_with_retry(
-                    local,
-                    host,
-                    port,
-                    split.prefetch,
-                    cfg,
-                    tcp_mux_slot,
-                    &session,
-                )
-                .await
-            } else {
-                let (ws, crypto, prefetched_ws_messages) =
-                    match open_legacy_biba_channel(&cfg, &host, port).await {
-                        Ok(x) => x,
-                        Err(e) => {
-                            if !connect_replied {
-                                let _ = http_connect::reply_connect_error(
-                                    &mut local,
-                                    502,
-                                    "Bad Gateway",
-                                )
-                                .await;
-                            }
-                            return Err(e);
-                        }
-                    };
-                if !connect_replied {
-                    http_connect::reply_connect_ok(&mut local).await?;
-                }
-                ws_bridge::bridge_ws_tcp_padded(
-                    ws,
-                    prefetched_ws_messages,
-                    local,
-                    split.prefetch,
-                    cfg.max_pad,
-                    cfg.decoy_max,
-                    Some(crypto),
-                    cfg.max_ws_binary,
-                    cfg.ws_ping_secs,
-                    cfg.ws_ping_jitter_percent,
-                    cfg.ws_binary_send_jitter_ms,
-                    cfg.ws_jitter_min_ms,
-                    cfg.ws_jitter_max_ms,
-                    TunnelEnd::Client,
-                    cfg.pad_mode,
-                    cfg.dummy_interval_secs,
-                    ServerWsOutTiming::default(),
-                )
-                .await
-            }
+            proxy.connect(local, host, port, client_prefetch, ConnectReply::Http).await
         }
-        Ok(http_connect::HttpProxyHandshake::ForwardHttp {
-            host,
-            port,
-            to_origin,
-        }) => {
-            if !cfg.force_tunnel && crate::domain_route::should_bypass(&host) {
-                return direct_bypass_relay_preface(local, &host, port, to_origin).await;
-            }
-            if cfg.use_tcp_mux {
-                if let Err(e) = ensure_tcp_mux_ready(&cfg, &tcp_mux_slot, &session).await {
-                    let _ = http_connect::reply_connect_error(&mut local, 502, "Bad Gateway").await;
-                    return Err(e);
-                }
-                tcp_mux_open_stream_with_retry(
-                    local,
-                    host,
-                    port,
-                    to_origin,
-                    cfg,
-                    tcp_mux_slot,
-                    &session,
-                )
-                .await
-            } else {
-                tunnel_to_biba(local, host, port, cfg, to_origin).await
-            }
+        Ok(http_connect::HttpProxyHandshake::Health) => {
+            local.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await?;
+            Ok(())
+        }
+        Ok(http_connect::HttpProxyHandshake::ForwardHttp { prefix }) => {
+            proxy.serve_http(local, prefix).await
         }
         Err(e) => {
             if http_connect::is_benign_handshake_abort(&e) {
@@ -2068,36 +1706,6 @@ where
         ws.send(Message::Binary(Bytes::from(v))).await?;
     }
     Ok(())
-}
-
-async fn tunnel_to_biba(
-    local: TcpStream,
-    host: String,
-    port: u16,
-    cfg: Arc<ClientCfg>,
-    tcp_uplink_prefix: Vec<u8>,
-) -> anyhow::Result<()> {
-    let (ws, crypto, prefetched_ws_messages) = open_legacy_biba_channel(&cfg, &host, port).await?;
-    ws_bridge::bridge_ws_tcp_padded(
-        ws,
-        prefetched_ws_messages,
-        local,
-        tcp_uplink_prefix,
-        cfg.max_pad,
-        cfg.decoy_max,
-        Some(crypto),
-        cfg.max_ws_binary,
-        cfg.ws_ping_secs,
-        cfg.ws_ping_jitter_percent,
-        cfg.ws_binary_send_jitter_ms,
-        cfg.ws_jitter_min_ms,
-        cfg.ws_jitter_max_ms,
-        TunnelEnd::Client,
-        cfg.pad_mode,
-        cfg.dummy_interval_secs,
-        ServerWsOutTiming::default(),
-    )
-    .await
 }
 
 /// Default `max_ws_binary` for clients (BibaV2.1 MTU cap).
@@ -2710,19 +2318,12 @@ mod http_split_bypass_tests {
         })
     }
 
-    #[tokio::test]
-    async fn profile_probe_forces_tunnel_even_for_bypassed_target() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (_client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-        let (mut stream, _) = accepted.unwrap();
+    #[test]
+    fn profile_probe_forces_tunnel_even_for_bypassed_target() {
         let mut cfg = dummy_http_cfg();
-        let normal = resolve_domain_split_route(&cfg, "127.0.0.1", 80, &mut stream, vec![1, 2], false).await;
-        assert!(normal.direct);
+        assert!(cfg.direct("127.0.0.1"));
         Arc::make_mut(&mut cfg).force_tunnel = true;
-        let probe = resolve_domain_split_route(&cfg, "127.0.0.1", 80, &mut stream, vec![1, 2], false).await;
-        assert!(!probe.direct);
-        assert_eq!(probe.prefetch, vec![1, 2]);
+        assert!(!cfg.direct("127.0.0.1"));
     }
 
     #[tokio::test]

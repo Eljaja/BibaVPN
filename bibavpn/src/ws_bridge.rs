@@ -5,12 +5,8 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use std::collections::VecDeque;
 use std::io::Cursor;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
@@ -55,49 +51,6 @@ pub enum TunnelEnd {
     Server,
 }
 
-/// Bytes already read from the client TCP socket (e.g. TLS after HTTP CONNECT) before bridging.
-struct PrefixedRead {
-    prefix: Cursor<Vec<u8>>,
-    inner: OwnedReadHalf,
-}
-
-impl AsyncRead for PrefixedRead {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let pos = self.prefix.position() as usize;
-        let pref = self.prefix.get_ref();
-        if pos < pref.len() {
-            let rest = &pref[pos..];
-            let n = rest.len().min(buf.remaining());
-            buf.put_slice(&rest[..n]);
-            self.prefix.set_position((pos + n) as u64);
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-enum BridgedTcpRead {
-    Plain(OwnedReadHalf),
-    Prefixed(PrefixedRead),
-}
-
-impl AsyncRead for BridgedTcpRead {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            BridgedTcpRead::Plain(r) => Pin::new(r).poll_read(cx, buf),
-            BridgedTcpRead::Prefixed(r) => Pin::new(r).poll_read(cx, buf),
-        }
-    }
-}
-
 /// Bridge after OPEN: TCP ↔ WebSocket padded binary (optional BibaV2 AEAD).
 ///
 /// `tcp_uplink_prefix`: data already consumed from the client socket (forward before reading more).
@@ -109,7 +62,7 @@ impl AsyncRead for BridgedTcpRead {
 pub async fn bridge_ws_tcp_padded<S>(
     ws: WebSocketStream<S>,
     prefetched_ws_messages: Vec<WsBridgePrefetch>,
-    tcp: TcpStream,
+    tcp: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     tcp_uplink_prefix: Vec<u8>,
     max_pad: u8,
     decoy_max: u8,
@@ -192,15 +145,8 @@ where
         Ok::<_, anyhow::Error>(())
     };
 
-    let (tcp_read, mut tcp_write): (OwnedReadHalf, OwnedWriteHalf) = tcp.into_split();
-    let mut tcp_read = if tcp_uplink_prefix.is_empty() {
-        BridgedTcpRead::Plain(tcp_read)
-    } else {
-        BridgedTcpRead::Prefixed(PrefixedRead {
-            prefix: Cursor::new(tcp_uplink_prefix),
-            inner: tcp_read,
-        })
-    };
+    let (tcp_read, mut tcp_write) = tokio::io::split(tcp);
+    let mut tcp_read = Cursor::new(tcp_uplink_prefix).chain(tcp_read);
 
     let crypto_up = crypto.clone();
     let up = async move {
@@ -422,7 +368,7 @@ where
 mod tests {
     use super::*;
     use crate::protocol::encode_v3_open_ok;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
