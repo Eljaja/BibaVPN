@@ -23,40 +23,10 @@ pub enum HttpProxyHandshake {
         port: u16,
         client_prefetch: Vec<u8>,
     },
-    /// Plain HTTP: Windows often sends `GET http://host/path HTTP/1.1` instead of `CONNECT`.
-    /// Tunnel to `host:port` and send `to_origin` first (rewritten request line + headers + body prefix).
-    ForwardHttp {
-        host: String,
-        port: u16,
-        to_origin: Vec<u8>,
-    },
-}
-
-/// Respond to `GET /bibavpn-health` without opening a tunnel (desktop liveness probe).
-pub async fn try_serve_health_check(stream: &mut TcpStream) -> anyhow::Result<bool> {
-    let mut buf = [0u8; 128];
-    let n = stream.peek(&mut buf).await.context("health peek")?;
-    if n == 0 {
-        return Ok(false);
-    }
-    let prefix = std::str::from_utf8(&buf[..n]).unwrap_or("");
-    if !prefix.starts_with("GET /bibavpn-health ") && !prefix.starts_with("GET /bibavpn-health\r") {
-        return Ok(false);
-    }
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    read_header_line(&mut reader, &mut line, MAX_HEADER_BLOCK_BYTES)
-        .await
-        .context("health read line")?;
-    read_header_block(&mut reader).await?;
-    let stream = reader.into_inner();
-    stream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-        .await
-        .context("health write")?;
-    stream.flush().await.context("health flush")?;
-    Ok(true)
+    /// Replay the buffered bytes to the HTTP/1 dispatcher, which frames each
+    /// request separately, including pipelined requests in the same read.
+    ForwardHttp { prefix: Vec<u8> },
+    Health,
 }
 
 /// True when the peer opened TCP then closed before sending an HTTP request line.
@@ -74,20 +44,23 @@ pub async fn http_proxy_handshake(stream: &mut TcpStream) -> anyhow::Result<Http
     if n == 0 {
         bail!("empty request line");
     }
-    let request_line = request_line.trim_end_matches(['\r', '\n']);
-    let mut parts = request_line.split_whitespace();
+    let line = request_line.trim_end_matches(['\r', '\n']);
+    let mut parts = line.split_whitespace();
     let method = parts.next().context("empty request line")?;
     let target = parts.next().context("missing request target")?;
-    let version = parts.next().context("missing HTTP version")?;
+    parts.next().context("missing HTTP version")?;
     if parts.next().is_some() {
         bail!("bad request line");
     }
 
+    if method == "GET" && target == LOCAL_HEALTH_PATH {
+        read_header_block(&mut reader).await?;
+        return Ok(HttpProxyHandshake::Health);
+    }
     if method.eq_ignore_ascii_case("CONNECT") {
-        let authority = target.to_string();
+        let (h, p) = parse_authority(target)?;
         read_header_block(&mut reader).await?;
         let prefetch = reader.buffer().to_vec();
-        let (h, p) = parse_authority(&authority)?;
         return Ok(HttpProxyHandshake::Connect {
             host: h,
             port: p,
@@ -100,26 +73,9 @@ pub async fn http_proxy_handshake(stream: &mut TcpStream) -> anyhow::Result<Http
     if !scheme.eq_ignore_ascii_case("http") {
         bail!("unsupported proxy URI scheme ({scheme}); use CONNECT for HTTPS targets");
     }
-    let host = uri.host().context("URI missing host")?.to_string();
-    let port = uri.port_u16().unwrap_or(80);
-    let path_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/");
-
-    let new_first = format!("{method} {path_query} {version}\r\n");
-    let mut to_origin = Vec::new();
-    to_origin.extend_from_slice(new_first.as_bytes());
-    read_header_lines_into(&mut reader, &mut to_origin).await?;
-    to_origin.extend_from_slice(b"\r\n");
-    to_origin.extend_from_slice(reader.buffer());
-
-    Ok(HttpProxyHandshake::ForwardHttp {
-        host,
-        port,
-        to_origin,
-    })
+    let mut prefix = request_line.into_bytes();
+    prefix.extend_from_slice(reader.buffer());
+    Ok(HttpProxyHandshake::ForwardHttp { prefix })
 }
 
 /// Read one CRLF/LF-terminated line, refusing to buffer more than the caller's
@@ -170,32 +126,7 @@ async fn read_header_block<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> anyhow
     Ok(())
 }
 
-async fn read_header_lines_into<R: AsyncBufReadExt + Unpin>(
-    reader: &mut R,
-    out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
-    let mut total = 0u64;
-    loop {
-        let mut line = String::new();
-        let n = read_header_line(
-            reader,
-            &mut line,
-            MAX_HEADER_BLOCK_BYTES.saturating_sub(total),
-        )
-        .await?;
-        if n == 0 {
-            bail!("unexpected eof in http headers");
-        }
-        total += n as u64;
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        out.extend_from_slice(line.as_bytes());
-    }
-    Ok(())
-}
-
-fn parse_authority(auth: &str) -> anyhow::Result<(String, u16)> {
+pub(crate) fn parse_authority(auth: &str) -> anyhow::Result<(String, u16)> {
     let auth = auth.trim();
     if auth.is_empty() {
         bail!("empty authority");
@@ -229,7 +160,7 @@ fn parse_authority(auth: &str) -> anyhow::Result<(String, u16)> {
     Ok((auth.to_string(), 443))
 }
 
-pub async fn reply_connect_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
+pub async fn reply_connect_ok(stream: &mut (impl tokio::io::AsyncWrite + Unpin)) -> anyhow::Result<()> {
     stream
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
@@ -239,7 +170,7 @@ pub async fn reply_connect_ok(stream: &mut TcpStream) -> anyhow::Result<()> {
 }
 
 pub async fn reply_connect_error(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     status: u16,
     reason: &str,
 ) -> anyhow::Result<()> {
@@ -252,7 +183,7 @@ pub async fn reply_connect_error(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_authority, read_header_block, read_header_lines_into};
+    use super::{parse_authority, read_header_block};
     use http::Uri;
     use std::time::Duration;
     use tokio::io::{AsyncWriteExt, BufReader};
@@ -331,23 +262,6 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(2), read_header_block(&mut reader))
             .await
             .expect("must return promptly on EOF, not busy-loop");
-        let err = res.expect_err("EOF before the terminating blank line is an error");
-        assert!(format!("{err:#}").contains("unexpected eof"));
-    }
-
-    #[tokio::test]
-    async fn read_header_lines_into_errors_on_eof_instead_of_spinning() {
-        let (mut client, server) = tokio::io::duplex(64);
-        client.write_all(b"Host: example.com\r\n").await.unwrap();
-        drop(client);
-        let mut reader = BufReader::new(server);
-        let mut out = Vec::new();
-        let res = tokio::time::timeout(
-            Duration::from_secs(2),
-            read_header_lines_into(&mut reader, &mut out),
-        )
-        .await
-        .expect("must return promptly on EOF, not busy-loop");
         let err = res.expect_err("EOF before the terminating blank line is an error");
         assert!(format!("{err:#}").contains("unexpected eof"));
     }

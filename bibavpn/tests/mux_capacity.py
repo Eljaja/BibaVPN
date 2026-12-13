@@ -6,6 +6,8 @@ Run after cargo build -p bibavpn --bins:
 """
 import argparse
 import contextlib
+import http.client
+import http.server
 import os
 import re
 import secrets
@@ -42,6 +44,58 @@ class Echo(socketserver.BaseRequestHandler):
                 self.request.sendall(data)
         except OSError:
             pass
+
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        body = f"{self.server.server_port} {self.headers.get('Host')} {self.path}".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def start_origin(stack, ipv6=False):
+    class Server(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ipv6 else socket.AF_INET
+
+    server = stack.enter_context(Server(("::1" if ipv6 else "127.0.0.1", 0), Origin))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    return server.server_port
+
+
+def check_forward(http_port, destinations):
+    with socket.create_connection(("127.0.0.1", http_port), 5) as sock:
+        # Send both heads together. A read may return bytes for the next origin.
+        sock.sendall(b"".join(
+            f"GET http://{host}:{port}/x?q={i} HTTP/1.1\r\nHost: stale.test\r\n\r\n".encode()
+            for i, (host, port) in enumerate(destinations)))
+        with sock.makefile("rb") as reader:
+            for i, (host, port) in enumerate(destinations):
+                status = reader.readline()
+                assert status.startswith(b"HTTP/1.1 200 "), status
+                headers = http.client.parse_headers(reader)
+                body = reader.read(int(headers["Content-Length"]))
+                assert body == f"{port} {host}:{port} /x?q={i}".encode(), body
+
+
+def check_refusal(http_port, socks_port, host):
+    # Reserve the target without listening so no other test can take the port.
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", http_port), 5) as sock:
+            sock.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            assert receive(sock, 13) == b"HTTP/1.1 502 "
+        with socket.create_connection(("127.0.0.1", socks_port), 5) as sock:
+            sock.sendall(b"\x05\x01\x00")
+            assert receive(sock, 2) == b"\x05\x00"
+            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host.encode() + struct.pack("!H", port))
+            reply = receive(sock, 10)
+            assert reply[0] == 5 and reply[1] != 0, reply
 
 
 @contextlib.contextmanager
@@ -105,6 +159,13 @@ def main():
             # avoiding its intentional direct bypass for literal private addresses.
             target = "127.1"
             target_port = echo.server_address[1]
+            for host in ("127.0.0.1", target):
+                check_refusal(http_port, socks_port, host)
+            first, second = start_origin(stack), start_origin(stack)
+            check_forward(http_port, [("127.0.0.1", first), (target, second)])
+            if socket.has_ipv6:
+                check_forward(http_port, [("[::1]", start_origin(stack, ipv6=True))])
+            print("Refused direct and mux connects, per-request HTTP routing OK", flush=True)
 
             # Bypass environment proxies: this test only talks to local processes.
             metrics_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -156,14 +217,9 @@ def main():
                 sock.close()
                 sessions_return_to_mux_only()
                 print(f"{kind} overflow request succeeded", flush=True)
-            forward = stack.enter_context(socket.create_connection(("127.0.0.1", http_port), 5))
-            forward.sendall(f"GET http://{target}:{target_port}/prefetch HTTP/1.1\r\nHost: {target}:{target_port}\r\n\r\n".encode())
-            request_line = b"GET /prefetch HTTP/1.1\r\n"
-            received = receive(forward, len(request_line))
-            assert received == request_line, received
-            forward.close()
+            check_forward(http_port, [(target, first)])
             sessions_return_to_mux_only()
-            print("HTTP forward preserved its request prefix", flush=True)
+            print("HTTP forward overflow request reached the origin", flush=True)
             for sock in held:
                 sock.sendall(b"still alive")
                 assert receive(sock, 11) == b"still alive"

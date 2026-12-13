@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use bibavpn::http_connect::{http_proxy_handshake, try_serve_health_check, HttpProxyHandshake};
+use bibavpn::http_connect::{http_proxy_handshake, HttpProxyHandshake};
 use bibavpn::socks5::{
     is_benign_handshake_abort, socks5_read_command, socks5_reply_ok, socks5_reply_udp_associate,
     SocksCommand,
@@ -306,51 +306,6 @@ async fn http_connect_preserves_early_client_bytes() {
 }
 
 #[tokio::test]
-async fn http_absolute_form_is_rewritten_for_origin() {
-    let (mut client, mut server) = pair().await;
-    let (_, ()) = tokio::time::timeout(IO_TIMEOUT, async {
-        tokio::join!(
-            async {
-                client
-                    .write_all(
-                        b"GET http://example.com/path?q=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: t\r\n\r\nBODY",
-                    )
-                    .await
-                    .unwrap();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            },
-            async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                match http_proxy_handshake(&mut server).await.unwrap() {
-                    HttpProxyHandshake::ForwardHttp {
-                        host,
-                        port,
-                        to_origin,
-                    } => {
-                        assert_eq!(host, "example.com");
-                        assert_eq!(port, 80);
-                        assert!(
-                            to_origin.starts_with(b"GET /path?q=1 HTTP/1.1\r\n"),
-                            "request line not rewritten: {:?}",
-                            String::from_utf8_lossy(&to_origin)
-                        );
-                        assert!(
-                            to_origin.windows(18).any(|w| w == b"Host: example.com\r"),
-                            "Host header lost: {:?}",
-                            String::from_utf8_lossy(&to_origin)
-                        );
-                        assert!(to_origin.ends_with(b"BODY"), "body prefix lost");
-                    }
-                    other => panic!("expected ForwardHttp, got {other:?}"),
-                }
-            }
-        )
-    })
-    .await
-    .expect("http absolute form timed out");
-}
-
-#[tokio::test]
 async fn http_absolute_https_is_refused() {
     let (mut client, mut server) = pair().await;
     let (_, ()) = tokio::time::timeout(IO_TIMEOUT, async {
@@ -377,59 +332,15 @@ async fn http_absolute_https_is_refused() {
 }
 
 #[tokio::test]
-async fn http_health_check_does_not_open_a_tunnel() {
+async fn fragmented_health_request_is_local() {
     let (mut client, mut server) = pair().await;
-    let (body, handled) = tokio::time::timeout(IO_TIMEOUT, async {
-        tokio::join!(
-            async {
-                client
-                    .write_all(b"GET /bibavpn-health HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                    .await
-                    .unwrap();
-                // The handler keeps the TcpStream alive until the join
-                // completes, so wait for the known body instead of EOF.
-                let mut body = Vec::new();
-                let mut chunk = [0u8; 128];
-                while !body.ends_with(b"ok") {
-                    let n = client.read(&mut chunk).await.unwrap();
-                    assert!(n > 0, "connection closed before health body");
-                    body.extend_from_slice(&chunk[..n]);
-                }
-                body
-            },
-            async { try_serve_health_check(&mut server).await.unwrap() }
-        )
-    })
-    .await
-    .expect("health check timed out");
-    assert!(handled);
-    let text = String::from_utf8_lossy(&body);
-    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
-    assert!(text.ends_with("ok"), "{text}");
-}
-
-#[tokio::test]
-async fn http_health_check_ignores_other_requests() {
-    let (mut client, mut server) = pair().await;
-    let (_, ()) = tokio::time::timeout(IO_TIMEOUT, async {
-        tokio::join!(
-            async {
-                client
-                    .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
-                    .await
-                    .unwrap();
-            },
-            async {
-                assert!(!try_serve_health_check(&mut server).await.unwrap());
-                // Non-health prefix must not consume the request: the CONNECT
-                // parser still sees it.
-                assert!(matches!(
-                    http_proxy_handshake(&mut server).await.unwrap(),
-                    HttpProxyHandshake::Connect { .. }
-                ));
-            }
-        )
-    })
-    .await
-    .expect("health passthrough timed out");
+    client.write_all(b"GET /biba").await.unwrap();
+    let handshake = http_proxy_handshake(&mut server);
+    tokio::pin!(handshake);
+    assert!(futures_util::poll!(&mut handshake).is_pending());
+    client.write_all(b"vpn-health HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(IO_TIMEOUT, handshake).await.unwrap().unwrap(),
+        HttpProxyHandshake::Health
+    ));
 }

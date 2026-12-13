@@ -1,5 +1,6 @@
 pub mod device;
 pub mod frag;
+mod liveness;
 
 use std::collections::VecDeque;
 use std::io;
@@ -26,6 +27,7 @@ use yggdrasil::ipv6rwc::ReadWriteCloser;
 
 use self::device::YggDevice;
 use self::frag::FragReassembler;
+use self::liveness::TcpLiveness;
 
 // ── Time helper ───────────────────────────────────────────────────────────────
 
@@ -94,6 +96,7 @@ struct NetstackState {
     iface: Interface,
     device: YggDevice,
     sockets: SocketSet<'static>,
+    tcp_liveness: TcpLiveness,
     /// All tasks that are waiting on any socket event.
     wakers: Vec<Waker>,
     /// Pending TCP connect commands.
@@ -122,14 +125,22 @@ impl NetstackState {
     /// releasing the lock).
     fn run_poll(&mut self, now: SmolInstant) -> (Vec<Vec<u8>>, Vec<Waker>) {
         static POLL_COUNT: AtomicU64 = AtomicU64::new(0);
+        self.tcp_liveness.expire(&mut self.sockets, now);
         loop {
             // smoltcp drains its Device within one poll. Service listeners
             // between packets so a SYN batch cannot exhaust the listen pool.
+            let incoming = match self.device.rx_queue.front() {
+                Some(packet) => self.tcp_liveness.observe(packet, &self.sockets, now),
+                None => None,
+            };
             self.iface.poll(
                 now,
                 &mut SinglePacketDevice { device: &mut self.device, received: false },
                 &mut self.sockets,
             );
+            if let Some(incoming) = incoming {
+                incoming.confirm(&self.sockets, now);
+            }
             self.service_listeners(now);
             if self.device.rx_queue.is_empty() {
                 break;
@@ -181,6 +192,9 @@ impl NetstackState {
             let result = socket
                 .connect(cx, cmd.remote, cmd.local_port)
                 .map_err(|e| format!("{:?}", e));
+            if result.is_ok() {
+                self.tcp_liveness.track(cmd.handle, socket, None);
+            }
             let _ = cmd.result_tx.send(result);
         }
     }
@@ -226,6 +240,7 @@ impl NetstackState {
                         entry.listen_ep.port
                     );
                     entry.listen_pool.swap_remove(i);
+                    self.tcp_liveness.track(handle, socket, Some(now));
                     entry.accept_queue.push_back(handle);
                     queued = true;
                 } else {
@@ -298,6 +313,7 @@ impl NetstackState {
                 if !done {
                     self.sockets.get_mut::<tcp::Socket>(handle).abort();
                 }
+                self.tcp_liveness.remove(handle);
                 self.sockets.remove(handle);
                 self.closing.swap_remove(i);
             } else {
@@ -311,6 +327,7 @@ impl NetstackState {
     fn close(&mut self) -> Vec<Waker> {
         self.closed = true;
         self.pending_connects.clear();
+        self.tcp_liveness = TcpLiveness::default();
         let mut wakers = std::mem::take(&mut self.wakers);
         for (_, socket) in self.sockets.iter_mut() {
             if let Socket::Tcp(socket) = socket {
@@ -404,6 +421,7 @@ impl YggNetstack {
             iface,
             device,
             sockets: SocketSet::new(vec![]),
+            tcp_liveness: TcpLiveness::default(),
             wakers: Vec::new(),
             pending_connects: Vec::new(),
             listeners: Vec::new(),
@@ -791,6 +809,7 @@ impl Drop for TcpStream {
             let state = sock.state();
             if !self.graceful_close || s.closed || state == tcp::State::Closed {
                 s.sockets.get_mut::<tcp::Socket>(self.handle).abort();
+                s.tcp_liveness.remove(self.handle);
                 s.sockets.remove(self.handle);
             } else {
                 // Preserve queued data: FIN must follow it instead of an RST
@@ -1211,6 +1230,7 @@ mod tests {
                 iface,
                 device,
                 sockets: SocketSet::new(vec![]),
+                tcp_liveness: TcpLiveness::default(),
                 wakers: Vec::new(),
                 pending_connects: Vec::new(),
                 listeners: Vec::new(),
@@ -1411,6 +1431,60 @@ mod tests {
                 Poll::Ready(Ok(stream)) => streams.push(stream),
                 _ => panic!("batched connection was not accepted"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn outgoing_pings_do_not_extend_the_last_tcp_ack_deadline() {
+        let client = isolated_netstack(1);
+        let server = isolated_netstack(2);
+        let listener = server.listen_tcp(18185).unwrap();
+        let mut dial = Box::pin(client.dial_tcp(SocketAddr::new(server.our_addr.into(), 18185)));
+        assert!(poll_once(dial.as_mut()).is_pending());
+        exchange_at(&client, &server, 0);
+        let mut outgoing = dial.await.unwrap();
+        let mut incoming = listener.accept().await.unwrap();
+
+        // Confirm the last server write with a pure ACK, well after the
+        // handshake. The next write will find smoltcp's TX buffer empty.
+        incoming.write_all(b"authenticated").await.unwrap();
+        let data = packets_at(&server, 10_000);
+        assert!(!data.is_empty());
+        lock_state(&client.state).device.rx_queue.extend(data);
+        let last_data = 10_000;
+        let mut acks = packets_at(&client, last_data);
+        acks.extend(packets_at(&client, 10_050));
+        assert!(!acks.is_empty());
+        lock_state(&server.state).device.rx_queue.extend(acks);
+        let last_ack = 10_100;
+        packets_at(&server, last_ack);
+        let mut received = [0; 13];
+        outgoing.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"authenticated");
+
+        // Partition the peers. Each side must time out relative to its own
+        // last input (data on the client and a pure ACK on the server).
+        for (stack, stream, last_rx) in [
+            (&server, &mut incoming, last_ack),
+            (&client, &mut outgoing, last_data),
+        ] {
+            let handle = stream.handle;
+            let socket_state = || {
+                let state = lock_state(&stack.state);
+                let socket = state.sockets.get::<tcp::Socket>(handle);
+                (socket.state(), socket.send_queue())
+            };
+            assert_eq!(socket_state(), (tcp::State::Established, 0));
+            for elapsed in (25_000..120_000).step_by(25_000) {
+                stream.write_all(b"ping").await.unwrap();
+                packets_at(stack, last_rx + elapsed);
+            }
+            packets_at(stack, last_rx + 119_999);
+            assert_eq!(socket_state().0, tcp::State::Established);
+            packets_at(stack, last_rx + 120_000);
+            assert_eq!(socket_state().0, tcp::State::Closed);
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            assert!(stream.write_all(b"expired").await.is_err());
         }
     }
 

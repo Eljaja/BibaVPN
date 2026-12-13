@@ -179,7 +179,7 @@ pub async fn socks5_handshake(local: &mut TcpStream) -> anyhow::Result<(String, 
 }
 
 /// SOCKS5 reply: success, bind 0.0.0.0:0
-pub async fn socks5_reply_ok(local: &mut TcpStream) -> anyhow::Result<()> {
+pub async fn socks5_reply_ok(local: &mut (impl tokio::io::AsyncWrite + Unpin)) -> anyhow::Result<()> {
     const REPLY: &[u8] = &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     local.write_all(REPLY).await.context("socks reply")?;
     Ok(())
@@ -227,7 +227,7 @@ pub async fn socks5_reply_udp_associate(
     Ok(())
 }
 
-pub async fn socks5_reply_err(local: &mut TcpStream) -> anyhow::Result<()> {
+pub async fn socks5_reply_err(local: &mut (impl tokio::io::AsyncWrite + Unpin)) -> anyhow::Result<()> {
     const REPLY: &[u8] = &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0];
     let _ = local.write_all(REPLY).await;
     Ok(())

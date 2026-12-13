@@ -119,6 +119,26 @@ After HELLO/ACK, the client sends **AUTH** and channel setup using these
 
 These replace legacy ASCII `BIBA\x01…` **control** magics for the live protocol.
 
+### TCP mux connection confirmation
+
+Mux records carry a big-endian `u32` stream ID, one flags byte, a big-endian
+`u32` payload length and the payload. On stream zero, a `WIN` carrying
+`BFC1 | kind:u8 | receive_window:u32be` negotiates per-stream flow control.
+The client sends kind 1. Servers supporting TCP confirmation send kind 3
+first, followed by kind 2 for clients that only understand flow control.
+
+After kind 3, a proxy client sends `OPEN | CREDIT | CONFIRM` (`0x61`).
+The server replies on that stream with an empty `CONFIRM` (`0x40`) after
+TCP connect succeeds, ahead of any destination bytes. A failed connect
+returns `RST`. The client waits up to 15 seconds for negotiation and
+confirmation before failing the stream. It sends the HTTP CONNECT or SOCKS5
+success reply before forwarding buffered bytes in either direction.
+
+Without kind 3, the regular v3 client can use a dedicated TCP OPEN with
+`OPEN_FLAG_STATUS` before sending any mux OPEN for that request. REALITY
+requires a server with mux confirmation. Older clients can still send plain
+or credit-only OPEN records to a new server.
+
 ### UDP inner records (inside AEAD, after UDP_MUX is open)
 
 | Opcode (hex) | Meaning |

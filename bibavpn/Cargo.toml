@@ -35,6 +35,9 @@ subtle = "2"
 futures-util = "0.3"
 http = "1"
 httparse = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rand = "0.8"
 rcgen = "0.14"
 serde = { version = "1", features = ["derive"] }

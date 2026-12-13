@@ -5,21 +5,28 @@
 //! 3) Telegram Desktop (официальный бинарник): «Use system proxy» на Linux не работает
 //!    (force-disabled upstream) — открываем `tg://socks?server=…&port=…` (явный SOCKS5)
 //!
-//! Split-tunnel: домены в `ignore-hosts` (+ `NO_PROXY`).
+//! Split-tunnel: весь список в `ignore-hosts` и в маршрутизаторе локального
+//! прокси. В `NO_PROXY` помещается только ограниченный префикс списка.
 
-use std::collections::HashMap;
+use gio::glib::{ToVariant, Variant, VariantTy};
+use gio::prelude::SettingsExt;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use gio::prelude::SettingsExt;
 
 const SCHEMA: &str = "org.gnome.system.proxy";
 const SCHEMA_HTTP: &str = "org.gnome.system.proxy.http";
 const SCHEMA_HTTPS: &str = "org.gnome.system.proxy.https";
 const SCHEMA_SOCKS: &str = "org.gnome.system.proxy.socks";
 const SCHEMA_FTP: &str = "org.gnome.system.proxy.ftp";
+
+// Every inherited KEY=value counts against execve's per-string limit (32 pages)
+// and the total argv + env budget. Leave room for both spellings and other vars.
+const MAX_NO_PROXY_BYTES: usize = 16 * 1024;
+const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
 
 const PROXY_ENV_KEYS: &[&str] = &[
     "ALL_PROXY",
@@ -32,27 +39,37 @@ const PROXY_ENV_KEYS: &[&str] = &[
     "no_proxy",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpSlotBackup {
     enabled: bool,
     host: String,
     port: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HostPortBackup {
     host: String,
     port: i32,
 }
 
-#[derive(Debug, Clone, Default)]
+type ProxyEnv = HashMap<String, String>;
+
+#[derive(Debug, Clone)]
 struct EnvBackup {
-    /// Previous systemd --user environment values (None = key was unset).
-    values: HashMap<String, Option<String>>,
+    original: ProxyEnv,
+    applied: ProxyEnv,
+    activation_updated: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProxyBackup {
+    original: ProxySettings,
+    applied: Option<ProxySettings>,
+    env: Option<EnvBackup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxySettings {
     mode: String,
     use_same_proxy: bool,
     ignore_hosts: String,
@@ -60,7 +77,6 @@ pub struct ProxyBackup {
     https: HostPortBackup,
     socks: HostPortBackup,
     ftp: HostPortBackup,
-    env: EnvBackup,
 }
 
 fn gsettings_available() -> bool {
@@ -97,23 +113,21 @@ fn gsettings_set(schema: &str, key: &str, value: &str) -> Result<(), String> {
     let settings_schema = gio::SettingsSchemaSource::default()
         .and_then(|source| source.lookup(schema, true))
         .ok_or_else(|| format!("gsettings schema {schema} is unavailable"))?;
-    let settings = gio::Settings::new_full(
-        &settings_schema,
-        None::<&gio::SettingsBackend>,
-        None,
-    );
+    let settings = gio::Settings::new_full(&settings_schema, None::<&gio::SettingsBackend>, None);
     set_gsettings_value(&settings, key, value)
         .map_err(|e| format!("gsettings set {schema} {key}: {e}"))
 }
 
 fn set_gsettings_value(settings: &gio::Settings, key: &str, value: &str) -> Result<(), String> {
-    let schema = settings.settings_schema().ok_or("settings schema is unavailable")?;
+    let schema = settings
+        .settings_schema()
+        .ok_or("settings schema is unavailable")?;
     if !schema.has_key(key) {
         return Err(format!("unknown settings key {key}"));
     }
     let value_type = schema.key(key).value_type();
-    let value = gio::glib::Variant::parse(Some(value_type.as_ref()), value)
-        .map_err(|e| e.to_string())?;
+    let value =
+        gio::glib::Variant::parse(Some(value_type.as_ref()), value).map_err(|e| e.to_string())?;
     // Keep the entire value out of execve argv: a single Linux argument is
     // capped at 32 pages (typically 128 KiB), independently of total ARG_MAX.
     settings.set_value(key, &value).map_err(|e| e.to_string())?;
@@ -187,24 +201,12 @@ fn normalize_ignore_host(host: &str) -> String {
     }
 }
 
-fn parse_ignore_hosts_list(raw: &str) -> Vec<String> {
-    let t = raw.trim();
-    let inner = t
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(t);
-    let mut out = Vec::new();
-    for part in inner.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
-        }
-        let s = parse_gvariant_string(p);
-        if !s.is_empty() {
-            out.push(s);
-        }
-    }
-    out
+fn parse_ignore_hosts_list(raw: &str) -> Result<Vec<String>, String> {
+    // gsettings prints an empty string array as `@as []`.
+    Variant::parse(Some(VariantTy::STRING_ARRAY), raw)
+        .map_err(|e| format!("gsettings ignore-hosts: {e}"))?
+        .get::<Vec<String>>()
+        .ok_or_else(|| "gsettings ignore-hosts: ожидался список строк".to_string())
 }
 
 fn format_ignore_hosts_list(hosts: &[String]) -> String {
@@ -215,11 +217,12 @@ fn format_ignore_hosts_list(hosts: &[String]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
-fn merge_ignore_hosts(existing_raw: &str, split_tunnel_hosts: &[String]) -> String {
-    let mut hosts = parse_ignore_hosts_list(existing_raw);
+fn merge_ignore_hosts(existing_raw: &str, split_tunnel_hosts: &[String]) -> Result<String, String> {
+    let mut hosts = parse_ignore_hosts_list(existing_raw)?;
+    let mut seen: HashSet<_> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
     for h in split_tunnel_hosts {
         let n = normalize_ignore_host(h);
-        if !n.is_empty() && !hosts.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+        if !n.is_empty() && seen.insert(n.to_ascii_lowercase()) {
             hosts.push(n);
         }
     }
@@ -242,73 +245,84 @@ fn merge_ignore_hosts(existing_raw: &str, split_tunnel_hosts: &[String]) -> Stri
         "client-update.akamai.steamstatic.com",
         "client-update.fastly.steamstatic.com",
     ] {
-        if !hosts.iter().any(|x| x.eq_ignore_ascii_case(req)) {
+        if seen.insert(req.to_string()) {
             hosts.push(req.to_string());
         }
     }
-    format_ignore_hosts_list(&hosts)
+    Ok(format_ignore_hosts_list(&hosts))
 }
 
 fn schema_exists() -> bool {
     gsettings_get(SCHEMA, "mode").is_ok()
 }
 
-fn read_systemd_user_environment() -> HashMap<String, String> {
-    let out = Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else {
-        return HashMap::new();
-    };
-    if !out.status.success() {
-        return HashMap::new();
-    }
-    let mut map = HashMap::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        map.insert(k.to_string(), v.to_string());
-    }
-    map
+fn session_bus() -> Result<gio::DBusConnection, String> {
+    gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        .map_err(|e| format!("D-Bus session: {e}"))
 }
 
-fn snapshot_proxy_env() -> EnvBackup {
-    let current = read_systemd_user_environment();
-    let mut values = HashMap::new();
-    for key in PROXY_ENV_KEYS {
-        values.insert((*key).to_string(), current.get(*key).cloned());
-    }
-    EnvBackup { values }
+fn systemd_call(
+    bus: &gio::DBusConnection,
+    interface: &str,
+    method: &str,
+    args: &Variant,
+) -> Result<Variant, String> {
+    bus.call_sync(
+        Some("org.freedesktop.systemd1"),
+        "/org/freedesktop/systemd1",
+        interface,
+        method,
+        Some(args),
+        None,
+        gio::DBusCallFlags::NONE,
+        5000,
+        gio::Cancellable::NONE,
+    )
+    .map_err(|e| format!("systemd --user {method}: {e}"))
+}
+
+fn read_systemd_user_environment(bus: &gio::DBusConnection) -> Result<ProxyEnv, String> {
+    // Avoid systemctl show-environment's shell quoting when restoring values.
+    let response = systemd_call(
+        bus,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &(SYSTEMD_MANAGER, "Environment").to_variant(),
+    )?;
+    let vars = response
+        .get::<(Variant,)>()
+        .and_then(|(env,)| env.get::<Vec<String>>())
+        .ok_or("systemd --user: неверный формат Environment")?;
+    Ok(vars
+        .iter()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, _)| PROXY_ENV_KEYS.contains(k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect())
 }
 
 fn no_proxy_list(split_tunnel_hosts: &[String]) -> String {
-    let mut hosts = vec![
-        "localhost".into(),
-        "127.0.0.1".into(),
-        "::1".into(),
-        "10.0.0.0/8".into(),
-        "172.16.0.0/12".into(),
-        "192.168.0.0/16".into(),
-        "169.254.0.0/16".into(),
-        "100.64.0.0/10".into(),
-        "fc00::/7".into(),
-        "fe80::/10".into(),
-        "*.local".into(),
-        "tauri.localhost".into(),
-    ];
-    for h in split_tunnel_hosts {
-        let n = normalize_ignore_host(h);
-        // NO_PROXY uses host/domain forms; strip leading dot for broader match.
-        let n = n.trim_start_matches('.').to_string();
-        if !n.is_empty() && !hosts.iter().any(|x: &String| x.eq_ignore_ascii_case(&n)) {
-            hosts.push(n);
+    let mut list = String::from(concat!(
+        "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,",
+        "169.254.0.0/16,100.64.0.0/10,fc00::/7,fe80::/10,*.local,tauri.localhost"
+    ));
+    let mut seen: HashSet<_> = list.split(',').map(str::to_owned).collect();
+    for host in split_tunnel_hosts {
+        let normalized = normalize_ignore_host(host);
+        let domain = normalized.trim_start_matches('.');
+        if domain.is_empty() || !seen.insert(domain.to_ascii_lowercase()) {
+            continue;
         }
+        // D-Bus accepts much larger strings, but the next program launched
+        // with that environment would fail with E2BIG. Only append whole hosts.
+        if list.len() + 1 + domain.len() > MAX_NO_PROXY_BYTES {
+            tracing::info!(target: "bibavpn_desktop", "NO_PROXY ограничен {MAX_NO_PROXY_BYTES} байтами, полный список применяет локальный прокси");
+            break;
+        }
+        list.push(',');
+        list.push_str(domain);
     }
-    hosts.join(",")
+    list
 }
 
 fn proxy_env_assignments(
@@ -317,12 +331,12 @@ fn proxy_env_assignments(
     socks_host: &str,
     socks_port: i32,
     split_tunnel_hosts: &[String],
-) -> Vec<(String, String)> {
+) -> ProxyEnv {
     let http = format!("http://{http_host}:{http_port}");
     // Qt / Telegram read all_proxy; socks5h = DNS via proxy.
     let socks = format!("socks5h://{socks_host}:{socks_port}");
     let no_proxy = no_proxy_list(split_tunnel_hosts);
-    vec![
+    HashMap::from([
         ("ALL_PROXY".into(), socks.clone()),
         ("all_proxy".into(), socks),
         ("HTTP_PROXY".into(), http.clone()),
@@ -331,121 +345,108 @@ fn proxy_env_assignments(
         ("https_proxy".into(), http),
         ("NO_PROXY".into(), no_proxy.clone()),
         ("no_proxy".into(), no_proxy),
-    ]
+    ])
 }
 
-fn set_systemd_user_environment(vars: &[(String, String)]) -> Result<(), String> {
-    if vars.is_empty() {
-        return Ok(());
-    }
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "set-environment"]);
-    for (k, v) in vars {
-        cmd.arg(format!("{k}={v}"));
-    }
-    let out = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("systemctl --user set-environment: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("systemctl --user set-environment: {}", err.trim()));
-    }
+fn update_systemd_environment(
+    bus: &gio::DBusConnection,
+    unset: &[&str],
+    set: &ProxyEnv,
+) -> Result<(), String> {
+    let assignments: Vec<_> = set.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    systemd_call(
+        bus,
+        SYSTEMD_MANAGER,
+        "UnsetAndSetEnvironment",
+        &(unset, assignments).to_variant(),
+    )?;
     Ok(())
 }
 
-fn unset_systemd_user_environment(keys: &[&str]) -> Result<(), String> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "unset-environment"]);
-    cmd.args(keys);
-    let out = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("systemctl --user unset-environment: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "systemctl --user unset-environment: {}",
-            err.trim()
-        ));
-    }
+fn update_activation_environment(bus: &gio::DBusConnection, vars: &ProxyEnv) -> Result<(), String> {
+    bus.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "UpdateActivationEnvironment",
+        Some(&(vars,).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        5000,
+        gio::Cancellable::NONE,
+    )
+    .map_err(|e| format!("D-Bus UpdateActivationEnvironment: {e}"))?;
     Ok(())
 }
 
-fn dbus_update_activation_environment(vars: &[(String, String)]) -> Result<(), String> {
-    if vars.is_empty() {
-        return Ok(());
-    }
-    let mut cmd = Command::new("dbus-update-activation-environment");
-    cmd.arg("--systemd");
-    for (k, v) in vars {
-        cmd.env(k, v);
-        cmd.arg(k);
-    }
-    let out = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("dbus-update-activation-environment: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        // Non-fatal on minimal sessions — systemd env still helps some launchers.
-        return Err(format!(
-            "dbus-update-activation-environment: {}",
-            err.trim()
-        ));
-    }
+fn apply_session_env(vars: ProxyEnv, backup: &mut Option<EnvBackup>) -> Result<(), String> {
+    let bus = session_bus()?;
+    // Never treat a failed snapshot as an empty environment. A reconnect keeps
+    // the original values from before the first successful apply.
+    let current = read_systemd_user_environment(&bus)?;
+    update_systemd_environment(&bus, &[], &vars)?;
+    let snapshot = backup.get_or_insert_with(|| EnvBackup {
+        original: current,
+        applied: ProxyEnv::new(),
+        activation_updated: false,
+    });
+    snapshot.applied = vars;
+    update_activation_environment(&bus, &snapshot.applied)?;
+    snapshot.activation_updated = true;
     Ok(())
 }
 
-fn apply_session_env(
-    http_host: &str,
-    http_port: i32,
-    socks_host: &str,
-    socks_port: i32,
-    split_tunnel_hosts: &[String],
-) {
-    let vars = proxy_env_assignments(
-        http_host,
-        http_port,
-        socks_host,
-        socks_port,
-        split_tunnel_hosts,
-    );
-    let _ = set_systemd_user_environment(&vars);
-    let _ = dbus_update_activation_environment(&vars);
-}
-
-fn restore_session_env(backup: &EnvBackup) {
-    let mut to_set = Vec::new();
-    let mut to_unset = Vec::new();
-    for key in PROXY_ENV_KEYS {
-        match backup.values.get(*key) {
-            Some(Some(v)) => to_set.push(((*key).to_string(), v.clone())),
-            _ => to_unset.push(*key),
+impl EnvBackup {
+    fn restore_values(&self, current: &ProxyEnv) -> (Vec<&'static str>, ProxyEnv) {
+        let mut unset = Vec::new();
+        let mut set = ProxyEnv::new();
+        for &key in PROXY_ENV_KEYS {
+            // Do not undo a user's replacement. Accept already-restored values
+            // so that a failed activation update can be retried independently.
+            if current.get(key) != self.applied.get(key)
+                && current.get(key) != self.original.get(key)
+            {
+                continue;
+            }
+            match self.original.get(key) {
+                Some(value) => {
+                    set.insert(key.to_string(), value.clone());
+                }
+                None => unset.push(key),
+            }
         }
+        (unset, set)
     }
-    if !to_unset.is_empty() {
-        let _ = unset_systemd_user_environment(&to_unset);
+}
+
+fn activation_values(unset: &[&str], set: &ProxyEnv) -> ProxyEnv {
+    // The activation API has neither Get nor Unset. Mirror the systemd snapshot,
+    // using empty strings for absent keys even in mixed backups.
+    let mut vars = set.clone();
+    vars.extend(unset.iter().map(|&k| (k.to_string(), String::new())));
+    vars
+}
+
+fn restore_session_env(backup: &EnvBackup) -> Result<(), String> {
+    let bus = session_bus()?;
+    let current = read_systemd_user_environment(&bus)?;
+    let (unset, set) = backup.restore_values(&current);
+    if unset.is_empty() && set.is_empty() {
+        return Ok(());
     }
-    if !to_set.is_empty() {
-        let _ = set_systemd_user_environment(&to_set);
-        let _ = dbus_update_activation_environment(&to_set);
+    // Restore systemd last in case the bus also forwards those empty values.
+    let activation = if backup.activation_updated {
+        update_activation_environment(&bus, &activation_values(&unset, &set))
     } else {
-        // Clear activation env keys we unset (best-effort: set empty).
-        let cleared: Vec<(String, String)> = to_unset
-            .iter()
-            .map(|k| ((*k).to_string(), String::new()))
-            .collect();
-        let _ = dbus_update_activation_environment(&cleared);
+        Ok(())
+    };
+    combine_results(activation, update_systemd_environment(&bus, &unset, &set))
+}
+
+fn combine_results(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    match (first, second) {
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        (a, b) => a.and(b),
     }
 }
 
@@ -581,31 +582,84 @@ pub fn read_backup() -> io::Result<ProxyBackup> {
             "схема org.gnome.system.proxy недоступна",
         ));
     }
-    let mode = parse_gvariant_string(
-        &gsettings_get(SCHEMA, "mode").map_err(|e| io::Error::new(io::ErrorKind::Other, e))?,
-    );
-    let use_same_proxy = parse_gvariant_bool(
-        &gsettings_get(SCHEMA, "use-same-proxy")
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?,
-    );
-    let ignore_hosts = gsettings_get(SCHEMA, "ignore-hosts")
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    let http = read_http_slot().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    let https =
-        read_host_port(SCHEMA_HTTPS).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    let socks =
-        read_host_port(SCHEMA_SOCKS).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    let ftp = read_host_port(SCHEMA_FTP).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     Ok(ProxyBackup {
-        mode,
-        use_same_proxy,
-        ignore_hosts,
-        http,
-        https,
-        socks,
-        ftp,
-        env: snapshot_proxy_env(),
+        original: read_settings().map_err(io::Error::other)?,
+        applied: None,
+        env: None,
     })
+}
+
+fn read_settings() -> Result<ProxySettings, String> {
+    Ok(ProxySettings {
+        mode: parse_gvariant_string(&gsettings_get(SCHEMA, "mode")?),
+        use_same_proxy: parse_gvariant_bool(&gsettings_get(SCHEMA, "use-same-proxy")?),
+        ignore_hosts: gsettings_get(SCHEMA, "ignore-hosts")?,
+        http: read_http_slot()?,
+        https: read_host_port(SCHEMA_HTTPS)?,
+        socks: read_host_port(SCHEMA_SOCKS)?,
+        ftp: read_host_port(SCHEMA_FTP)?,
+    })
+}
+
+impl ProxySettings {
+    fn write_changes(&self, before: &Self) -> Result<(), String> {
+        if self.http != before.http {
+            write_http_slot(&self.http)?;
+        }
+        for (schema, slot, previous) in [
+            (SCHEMA_HTTPS, &self.https, &before.https),
+            (SCHEMA_SOCKS, &self.socks, &before.socks),
+            (SCHEMA_FTP, &self.ftp, &before.ftp),
+        ] {
+            if slot != previous {
+                write_host_port(schema, slot)?;
+            }
+        }
+        if self.use_same_proxy != before.use_same_proxy {
+            gsettings_set(SCHEMA, "use-same-proxy", &self.use_same_proxy.to_string())?;
+        }
+        if self.ignore_hosts != before.ignore_hosts {
+            gsettings_set(SCHEMA, "ignore-hosts", &self.ignore_hosts)?;
+        }
+        // Activate manual mode only after all endpoints have been written.
+        if self.mode != before.mode {
+            gsettings_set(SCHEMA, "mode", &format_gvariant_string(&self.mode))?;
+        }
+        Ok(())
+    }
+
+    fn restore_target(&self, applied: &Self, current: &Self) -> Self {
+        let mut target = self.clone();
+        // A slot belongs to us only as a whole. Even another loopback port
+        // can belong to a different proxy selected while Biba was connected.
+        if current.http != applied.http {
+            target.http.clone_from(&current.http);
+        }
+        if current.https != applied.https {
+            target.https.clone_from(&current.https);
+        }
+        if current.socks != applied.socks {
+            target.socks.clone_from(&current.socks);
+        }
+        if current.ftp != applied.ftp {
+            target.ftp.clone_from(&current.ftp);
+        }
+        let replaced = target.http != self.http
+            || target.https != self.https
+            || target.socks != self.socks
+            || target.ftp != self.ftp;
+        if replaced
+            || current.mode != applied.mode
+            || current.use_same_proxy != applied.use_same_proxy
+        {
+            target.mode.clone_from(&current.mode);
+            target.use_same_proxy = current.use_same_proxy;
+        }
+        if current.ignore_hosts != applied.ignore_hosts {
+            target.ignore_hosts.clone_from(&current.ignore_hosts);
+        }
+        target
+    }
 }
 
 fn split_host_port(hp: &str) -> Result<(String, i32), String> {
@@ -621,69 +675,63 @@ pub fn apply_proxy(
     socks_host_port: &str,
     _prior_proxy_override: Option<&str>,
     split_tunnel_hosts: &[String],
-) -> Result<(), String> {
-    if !gsettings_available() {
-        return Err(
-            "Системный прокси: не найден gsettings. Нужен GNOME/Pop/COSMIC (org.gnome.system.proxy)."
-                .into(),
-        );
-    }
-    if !schema_exists() {
-        return Err(
-            "Системный прокси: схема org.gnome.system.proxy недоступна на этой системе.".into(),
-        );
-    }
-
-    // `apply_proxy` only gets the target values, not the snapshot: take one here
-    // so a failure halfway through gsettings writes can be rolled back. Without
-    // this the caller returns an error, never stores a backup, and the user is
-    // left with `mode=manual` pointing at a listener that just shut down.
-    let backup = read_backup().map_err(|e| e.to_string())?;
-    match apply_proxy_inner(http_host_port, socks_host_port, split_tunnel_hosts, &backup) {
-        Ok(()) => Ok(()),
-        Err(e) => match restore(&backup) {
-            Ok(()) => Err(e),
-            Err(re) => Err(format!("{e}; откат настроек прокси: {re}")),
-        },
-    }
-}
-
-fn apply_proxy_inner(
-    http_host_port: &str,
-    socks_host_port: &str,
-    split_tunnel_hosts: &[String],
-    backup: &ProxyBackup,
+    backup: &mut ProxyBackup,
 ) -> Result<(), String> {
     let (http_host, http_port) = split_host_port(http_host_port)?;
     let (socks_host, socks_port) = split_host_port(socks_host_port)?;
-    let merged_ignore = merge_ignore_hosts(&backup.ignore_hosts, split_tunnel_hosts);
+    // The tunnel may have taken seconds to start. Refresh the snapshot just
+    // before applying and roll a partial write back to this exact state.
+    let previous = read_settings()?;
+    let original = if backup.applied.is_some() {
+        &backup.original
+    } else {
+        &previous
+    };
+    let desired = ProxySettings {
+        mode: "manual".into(),
+        use_same_proxy: false,
+        ignore_hosts: merge_ignore_hosts(&original.ignore_hosts, split_tunnel_hosts)?,
+        http: HttpSlotBackup {
+            enabled: true,
+            host: http_host.clone(),
+            port: http_port,
+        },
+        https: HostPortBackup {
+            host: http_host.clone(),
+            port: http_port,
+        },
+        socks: HostPortBackup {
+            host: socks_host.clone(),
+            port: socks_port,
+        },
+        ftp: HostPortBackup {
+            host: String::new(),
+            port: 0,
+        },
+    };
+    if let Err(e) = desired.write_changes(&previous) {
+        return match read_settings().and_then(|partial| previous.write_changes(&partial)) {
+            Ok(()) => Err(e),
+            Err(re) => Err(format!("{e}; откат настроек прокси: {re}")),
+        };
+    }
+    if backup.applied.is_none() {
+        backup.original = previous;
+    }
+    backup.applied = Some(desired);
 
-    gsettings_set(SCHEMA, "mode", "'manual'")?;
-    gsettings_set(SCHEMA, "use-same-proxy", "false")?;
-    gsettings_set(SCHEMA, "ignore-hosts", &merged_ignore)?;
-
-    gsettings_set(SCHEMA_HTTP, "host", &format_gvariant_string(&http_host))?;
-    gsettings_set(SCHEMA_HTTP, "port", &http_port.to_string())?;
-    gsettings_set(SCHEMA_HTTP, "enabled", "true")?;
-
-    gsettings_set(SCHEMA_HTTPS, "host", &format_gvariant_string(&http_host))?;
-    gsettings_set(SCHEMA_HTTPS, "port", &http_port.to_string())?;
-
-    gsettings_set(SCHEMA_SOCKS, "host", &format_gvariant_string(&socks_host))?;
-    gsettings_set(SCHEMA_SOCKS, "port", &socks_port.to_string())?;
-
-    gsettings_set(SCHEMA_FTP, "host", "''")?;
-    gsettings_set(SCHEMA_FTP, "port", "0")?;
-
-    // COSMIC: gsettings alone is often not enough (libproxy returns direct://).
-    // Env snapshot for restore is taken in read_backup() before apply.
-    apply_session_env(
+    // Minimal sessions may have no systemd user manager. Keep GSettings active
+    // and make any loss of environment-based proxying visible in the log.
+    let vars = proxy_env_assignments(
         &http_host,
         http_port,
         &socks_host,
         socks_port,
         split_tunnel_hosts,
     );
+    if let Err(e) = apply_session_env(vars, &mut backup.env) {
+        tracing::warn!(target: "bibavpn_desktop", "Прокси в окружении сеанса Linux: {e}");
+    }
     // Telegram: do not rely on system proxy / env — open explicit SOCKS5 deep link.
     open_telegram_socks(&socks_host, socks_port);
 
@@ -691,55 +739,18 @@ fn apply_proxy_inner(
 }
 
 pub fn restore(backup: &ProxyBackup) -> Result<(), String> {
-    write_http_slot(&backup.http)?;
-    write_host_port(SCHEMA_HTTPS, &backup.https)?;
-    write_host_port(SCHEMA_SOCKS, &backup.socks)?;
-    write_host_port(SCHEMA_FTP, &backup.ftp)?;
-    gsettings_set(
-        SCHEMA,
-        "use-same-proxy",
-        if backup.use_same_proxy {
-            "true"
-        } else {
-            "false"
-        },
-    )?;
-    gsettings_set(SCHEMA, "ignore-hosts", &backup.ignore_hosts)?;
-    gsettings_set(SCHEMA, "mode", &format_gvariant_string(&backup.mode))?;
-    restore_session_env(&backup.env);
-    Ok(())
-}
-
-/// Если снимок потерян, а manual-прокси указывает на loopback Biba — выключить.
-pub fn disable_if_residual_biba_proxy() -> Result<(), String> {
-    if !gsettings_available() || !schema_exists() {
-        return Ok(());
-    }
-    let mode = parse_gvariant_string(&gsettings_get(SCHEMA, "mode")?);
-    if mode != "manual" {
-        return Ok(());
-    }
-    let http = read_http_slot()?;
-    let https = read_host_port(SCHEMA_HTTPS)?;
-    let is_loopback = |host: &str| {
-        matches!(
-            host.trim().to_ascii_lowercase().as_str(),
-            "127.0.0.1" | "localhost"
-        )
+    let settings = match &backup.applied {
+        Some(applied) => read_settings().and_then(|current| {
+            backup
+                .original
+                .restore_target(applied, &current)
+                .write_changes(&current)
+        }),
+        None => Ok(()),
     };
-    let socks = read_host_port(SCHEMA_SOCKS)?;
-    if is_loopback(&http.host) || is_loopback(&https.host) || is_loopback(&socks.host) {
-        gsettings_set(SCHEMA, "mode", "'none'")?;
-        gsettings_set(SCHEMA_HTTP, "host", "''")?;
-        gsettings_set(SCHEMA_HTTP, "port", "0")?;
-        gsettings_set(SCHEMA_HTTP, "enabled", "false")?;
-        gsettings_set(SCHEMA_HTTPS, "host", "''")?;
-        gsettings_set(SCHEMA_HTTPS, "port", "0")?;
-        gsettings_set(SCHEMA_SOCKS, "host", "''")?;
-        gsettings_set(SCHEMA_SOCKS, "port", "0")?;
-        let _ = unset_systemd_user_environment(PROXY_ENV_KEYS);
-    }
-    Ok(())
+    // Always try both independent backends, even when GSettings failed.
+    let environment = backup.env.as_ref().map_or(Ok(()), restore_session_env);
+    combine_results(settings, environment)
 }
 
 #[cfg(test)]
@@ -756,14 +767,25 @@ mod tests {
         let hosts: Vec<String> = (0..4096)
             .map(|i| format!("long-subdomain-{i:05}.bypass.example.test"))
             .collect();
-        let serialized = format_ignore_hosts_list(&hosts);
+        let serialized = merge_ignore_hosts("@as []", &hosts).unwrap();
+        let merged = parse_ignore_hosts_list(&serialized).unwrap();
+        assert!(merged.starts_with(&hosts));
         assert!(serialized.len() > 128 * 1024);
         set_gsettings_value(&settings, "ignore-hosts", &serialized).unwrap();
-        assert_eq!(settings.value("ignore-hosts").get::<Vec<String>>().unwrap(), hosts);
+        assert_eq!(
+            settings.value("ignore-hosts").get::<Vec<String>>().unwrap(),
+            merged
+        );
         assert!(set_gsettings_value(&settings, "ignore-hosts", "['unterminated]").is_err());
-        assert_eq!(settings.value("ignore-hosts").get::<Vec<String>>().unwrap(), hosts);
+        assert_eq!(
+            settings.value("ignore-hosts").get::<Vec<String>>().unwrap(),
+            merged
+        );
         set_gsettings_value(&settings, "ignore-hosts", "[]").unwrap();
-        assert_eq!(settings.value("ignore-hosts").get::<Vec<String>>().unwrap(), Vec::<String>::new());
+        assert_eq!(
+            settings.value("ignore-hosts").get::<Vec<String>>().unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -781,7 +803,7 @@ mod tests {
 
     #[test]
     fn merge_adds_loopback_and_split() {
-        let merged = merge_ignore_hosts("['localhost']", &["*.bank.ru".into()]);
+        let merged = merge_ignore_hosts("['localhost']", &["*.bank.ru".into()]).unwrap();
         assert!(merged.contains("localhost"));
         assert!(merged.contains(".bank.ru"));
         assert!(merged.contains("127.0.0.0/8"));
@@ -791,8 +813,7 @@ mod tests {
 
     #[test]
     fn proxy_env_contains_private_cidrs_in_no_proxy() {
-        let v = proxy_env_assignments("127.0.0.1", 8080, "127.0.0.1", 1080, &[]);
-        let map: HashMap<_, _> = v.into_iter().collect();
+        let map = proxy_env_assignments("127.0.0.1", 8080, "127.0.0.1", 1080, &[]);
         let no = map.get("NO_PROXY").unwrap();
         assert!(no.contains("192.168.0.0/16"), "{no}");
         assert!(no.contains("10.0.0.0/8"), "{no}");
@@ -800,8 +821,7 @@ mod tests {
 
     #[test]
     fn proxy_env_contains_socks_and_http() {
-        let v = proxy_env_assignments("127.0.0.1", 8080, "127.0.0.1", 1080, &[]);
-        let map: HashMap<_, _> = v.into_iter().collect();
+        let map = proxy_env_assignments("127.0.0.1", 8080, "127.0.0.1", 1080, &[]);
         assert_eq!(map.get("all_proxy").unwrap(), "socks5h://127.0.0.1:1080");
         assert_eq!(map.get("https_proxy").unwrap(), "http://127.0.0.1:8080");
         assert!(map.get("no_proxy").unwrap().contains("localhost"));
@@ -809,16 +829,124 @@ mod tests {
 
     #[test]
     fn no_proxy_includes_split_tunnel_hosts() {
-        let v = proxy_env_assignments(
+        let map = proxy_env_assignments(
             "127.0.0.1",
             8080,
             "127.0.0.1",
             1080,
             &["*.sberbank.ru".into(), "tinkoff.ru".into()],
         );
-        let map: HashMap<_, _> = v.into_iter().collect();
         let no = map.get("NO_PROXY").unwrap();
         assert!(no.contains("sberbank.ru"), "{no}");
         assert!(no.contains("tinkoff.ru"), "{no}");
+    }
+
+    #[test]
+    fn large_split_list_exports_only_a_bounded_prefix_of_whole_domains() {
+        let hosts: Vec<_> = (0..4096)
+            .map(|i| format!("long-subdomain-{i:05}.bypass.example.test"))
+            .collect();
+        assert!(hosts.join(",").len() > 128 * 1024);
+        let vars = proxy_env_assignments("127.0.0.1", 8080, "127.0.0.1", 1080, &hosts);
+        let value = &vars["NO_PROXY"];
+        assert_eq!(value, &vars["no_proxy"]);
+        assert!(value.len() <= MAX_NO_PROXY_BYTES);
+        let defaults = no_proxy_list(&[]);
+        let split = value
+            .strip_prefix(&defaults)
+            .unwrap()
+            .strip_prefix(',')
+            .unwrap();
+        let count = split.split(',').count();
+        assert!(count < hosts.len());
+        assert_eq!(split, hosts[..count].join(","));
+        assert!(value.len() + 1 + hosts[count].len() > MAX_NO_PROXY_BYTES);
+    }
+
+    #[test]
+    fn no_proxy_accepts_exact_byte_limit_and_never_splits_utf8() {
+        let defaults = no_proxy_list(&[]);
+        let room = MAX_NO_PROXY_BYTES - defaults.len() - 1;
+        let exact = "a".repeat(room);
+        assert_eq!(no_proxy_list(&[exact]).len(), MAX_NO_PROXY_BYTES);
+        let oversized = format!("{}я", "a".repeat(room - 1));
+        assert_eq!(no_proxy_list(&[oversized]), defaults);
+    }
+
+    #[test]
+    fn restore_keeps_replaced_env_keys_and_clears_only_missing_originals() {
+        let original = ProxyEnv::from([
+            ("HTTP_PROXY".into(), "http://previous:3128".into()),
+            ("NO_PROXY".into(), "*.example.test,localhost".into()),
+            ("no_proxy".into(), String::new()),
+        ]);
+        let backup = EnvBackup {
+            original: original.clone(),
+            applied: proxy_env_assignments("127.0.0.1", 8080, "127.0.0.1", 1080, &[]),
+            activation_updated: true,
+        };
+        let mut current = backup.applied.clone();
+        current.insert("all_proxy".into(), "socks5://127.0.0.1:9999".into());
+        let (unset, set) = backup.restore_values(&current);
+        assert_eq!(set, original);
+        assert_eq!(
+            unset,
+            ["ALL_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+        );
+        let activation = activation_values(&unset, &set);
+        assert_eq!(activation["HTTP_PROXY"], "http://previous:3128");
+        assert_eq!(activation["ALL_PROXY"], "");
+        assert!(!activation.contains_key("all_proxy"));
+    }
+
+    #[test]
+    fn restore_preserves_a_replacement_proxy_and_user_edited_exceptions() {
+        let empty = HostPortBackup {
+            host: String::new(),
+            port: 0,
+        };
+        let original = ProxySettings {
+            mode: "none".into(),
+            use_same_proxy: true,
+            ignore_hosts: "@as []".into(),
+            http: HttpSlotBackup {
+                enabled: false,
+                host: String::new(),
+                port: 0,
+            },
+            https: empty.clone(),
+            socks: empty.clone(),
+            ftp: empty,
+        };
+        let applied = ProxySettings {
+            mode: "manual".into(),
+            use_same_proxy: false,
+            ignore_hosts: "['localhost']".into(),
+            http: HttpSlotBackup {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 8080,
+            },
+            https: HostPortBackup {
+                host: "127.0.0.1".into(),
+                port: 8080,
+            },
+            socks: HostPortBackup {
+                host: "127.0.0.1".into(),
+                port: 1080,
+            },
+            ftp: original.ftp.clone(),
+        };
+        assert_eq!(original.restore_target(&applied, &applied), original);
+        let mut current = applied.clone();
+        current.http.port = 3128;
+        current.ignore_hosts = "['private.example']".into();
+        let restored = original.restore_target(&applied, &current);
+        assert_eq!(restored.http, current.http);
+        assert_eq!(restored.mode, "manual");
+        assert!(!restored.use_same_proxy);
+        assert_eq!(restored.ignore_hosts, current.ignore_hosts);
+        assert_eq!(restored.https, original.https);
+        assert_eq!(restored.socks, original.socks);
     }
 }
