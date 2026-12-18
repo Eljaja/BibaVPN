@@ -6,7 +6,7 @@
 //!   messages from an mpsc channel. This eliminates mutex contention that
 //!   previously caused cascade disconnects under high peer counts.
 //! - `handle_conn()` spawns reader/writer tasks per peer.
-//! - `read_from()` receives delivered traffic via an mpsc channel.
+//! - `read_from()` waits on the bounded delivery queue.
 //! - `write_to()` sends traffic to the router actor for routing.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +28,6 @@ use crate::router::{PeerEntry, PeerId, Router, RouterAction, RouterAnnounce};
 use crate::traffic::{DeliveryQueue, TrafficPacket};
 use crate::types::{Addr, AsyncConn, Error, Result};
 use crate::wire;
-
-/// Default channel capacity for inbound traffic delivery.
-const RECV_CHANNEL_SIZE: usize = 512;
 
 /// Default channel capacity for peer writer.
 const PEER_WRITER_CHANNEL_SIZE: usize = 512;
@@ -267,7 +264,6 @@ async fn router_actor(
     mut rx: mpsc::Receiver<RouterMsg>,
     peers: Arc<Mutex<Peers>>,
     delivery_queue: Arc<DeliveryQueue>,
-    traffic_tx: mpsc::Sender<TrafficPacket>,
     path_notify_cb: Option<Arc<dyn Fn(PublicKey) + Send + Sync>>,
     cancel: CancellationToken,
 ) {
@@ -316,7 +312,7 @@ async fn router_actor(
                 router.expire_infos();
                 let actions = router.do_maintenance();
                 if !actions.is_empty() {
-                    dispatch_actions(actions, &peers, &delivery_queue, &traffic_tx, &path_notify_cb).await;
+                    dispatch_actions(actions, &peers, &delivery_queue, &path_notify_cb).await;
                 }
                 next_maint = tokio::time::Instant::now() + IDLE_MAINT_INTERVAL;
             }
@@ -325,7 +321,7 @@ async fn router_actor(
                 let topology = is_topology_msg(&msg);
                 handle_router_msg(
                     &mut router, msg, &peers, &delivery_queue,
-                    &traffic_tx, &path_notify_cb,
+                    &path_notify_cb,
                 ).await;
                 // Pull the next maintenance pass forward so the tree recompute
                 // and re-announce happen promptly after a topology change.
@@ -362,27 +358,26 @@ async fn handle_router_msg(
     msg: RouterMsg,
     peers: &Arc<Mutex<Peers>>,
     delivery_queue: &Arc<DeliveryQueue>,
-    traffic_tx: &mpsc::Sender<TrafficPacket>,
     path_notify_cb: &Option<Arc<dyn Fn(PublicKey) + Send + Sync>>,
 ) {
     match msg {
         RouterMsg::AddPeer { entry, done } => {
             let actions = router.add_peer(entry);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
             if let Some(tx) = done {
                 let _ = tx.send(());
             }
         }
         RouterMsg::RemovePeer { peer_id, key, port } => {
             let actions = router.remove_peer(peer_id, key, port);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::HandleRequest { peer_id, peer_key, req } => {
             // Look up peer entry and compute SigRes response
             if let Some(peers_map) = router.peers.get(&peer_key) {
                 if let Some(entry) = peers_map.get(&peer_id) {
                     let action = router.handle_request_with_data(entry, &req);
-                    dispatch_actions(vec![action], peers, delivery_queue, traffic_tx, path_notify_cb).await;
+                    dispatch_actions(vec![action], peers, delivery_queue, path_notify_cb).await;
                 }
             }
         }
@@ -391,36 +386,36 @@ async fn handle_router_msg(
         }
         RouterMsg::HandleAnnounce { peer_id, peer_key, ann } => {
             let actions = router.handle_announce(peer_id, &peer_key, &ann);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::HandleBloom { peer_key, filter } => {
             router.handle_bloom(&peer_key, filter);
         }
         RouterMsg::HandleTraffic { traffic } => {
             let actions = router.handle_traffic(traffic);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::SendTraffic { traffic } => {
             let actions = router.send_traffic(traffic);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::HandleLookup { peer_key, lookup } => {
             let actions = router.handle_lookup(&peer_key, &lookup);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::HandleNotify { peer_key, notify } => {
             let actions = router.handle_notify(&peer_key, &notify);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::HandleBroken { broken } => {
             let actions = router.handle_broken(&broken);
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::SendLookup { our_key, dest } => {
             let xform = router.blooms.x_key(&dest, &router.bloom_transform);
             router.pathfinder.ensure_rumor(xform);
             let actions = router.send_traffic(TrafficPacket::new(our_key, dest, Vec::new()));
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
         }
         RouterMsg::ForceRefresh => {
             router.force_refresh();
@@ -428,13 +423,13 @@ async fn handle_router_msg(
             // re-announce go out without waiting for the next 1s tick.
             let actions = router.do_maintenance();
             if !actions.is_empty() {
-                dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+                dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
             }
         }
         RouterMsg::ForceLookup { dest, reply } => {
             let actions = router.force_lookup(dest);
             let n = actions.iter().filter(|a| matches!(a, RouterAction::SendPathLookup { .. })).count();
-            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+            dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
             let _ = reply.send(n);
         }
         RouterMsg::GetPeers { reply } => {
@@ -577,8 +572,6 @@ pub struct PacketConnImpl {
     peers: Arc<Mutex<Peers>>,
     /// Delivery queue for receive buffering with backpressure.
     delivery_queue: Arc<DeliveryQueue>,
-    /// Inbound traffic channel (reader side).
-    traffic_rx: Mutex<mpsc::Receiver<TrafficPacket>>,
     /// Whether this PacketConn is closed.
     closed: AtomicBool,
     /// Cancellation token for background tasks.
@@ -595,7 +588,6 @@ impl PacketConnImpl {
         let router = Router::new(crypto, &config);
         let peers = Arc::new(Mutex::new(Peers::new()));
         let delivery_queue = DeliveryQueue::new(config.peer_max_message_size);
-        let (traffic_tx, traffic_rx) = mpsc::channel(RECV_CHANNEL_SIZE);
         let cancel = CancellationToken::new();
         let path_notify_cb = config.path_notify.clone();
 
@@ -606,11 +598,10 @@ impl PacketConnImpl {
         let actor_handle = {
             let peers = peers.clone();
             let delivery_queue = delivery_queue.clone();
-            let traffic_tx = traffic_tx.clone();
             let cancel = cancel.clone();
             let path_notify_cb = path_notify_cb.clone();
             tokio::spawn(router_actor(
-                router, router_rx, peers, delivery_queue, traffic_tx,
+                router, router_rx, peers, delivery_queue,
                 path_notify_cb, cancel,
             ))
         };
@@ -622,7 +613,6 @@ impl PacketConnImpl {
             router_handle,
             peers,
             delivery_queue,
-            traffic_rx: Mutex::new(traffic_rx),
             closed: AtomicBool::new(false),
             cancel,
             _actor_handle: actor_handle,
@@ -637,21 +627,9 @@ impl crate::types::PacketConn for PacketConnImpl {
             return Err(Error::Closed);
         }
 
-        // First, try to pop from the queue (if packets are already buffered)
-        let traffic = if let Some(pkt) = self.delivery_queue.try_pop_or_wait() {
-            pkt
-        } else {
-            // Queue was empty, recv_ready was incremented, now wait on channel
-            let mut rx = self.traffic_rx.lock().await;
-            let cancel = self.cancel.clone();
-
-            tokio::select! {
-                _ = cancel.cancelled() => return Err(Error::Closed),
-                pkt = rx.recv() => match pkt {
-                    Some(t) => t,
-                    None => return Err(Error::Closed),
-                },
-            }
+        let traffic = tokio::select! {
+            _ = self.cancel.cancelled() => return Err(Error::Closed),
+            packet = self.delivery_queue.recv() => packet,
         };
 
         let n = buf.len().min(traffic.payload.len());

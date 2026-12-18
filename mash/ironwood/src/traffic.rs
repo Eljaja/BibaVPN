@@ -8,7 +8,6 @@
 //! Ported from Arceliar/ironwood PR #49.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,20 +70,15 @@ impl TrafficPacket {
 // Packet queue: deficit round robin (DRR) scheduling, byte-bounded
 // ---------------------------------------------------------------------------
 
-// The byte caps below are a memory backstop, not the congestion control --
-// deciding *when* to drop is CoDel's job. They were previously 4x smaller
-// (16 / 4), which inverted those roles on any fast link: the daemon runs with
-// `peer_max_message_size = 65535 * 2`, so a flow could hold only 512 KB, and a
-// queue draining faster than ~280 Mbit/s hit that ceiling before its sojourn
-// could ever reach CoDel's 15 ms target. Measured on a real path, the caps
-// were doing all the dropping and CoDel none: the exit node's delivery queue
-// lost 0.081% of packets while its peak sojourn was 2.1 ms. At 1400-byte
-// packets that loss rate alone caps a single TCP flow at tens of Mbit/s.
+// The global byte cap bounds memory. A single address pair carries every TCP
+// session between two nodes, so allow a 4 MiB window plus framing and bursts
+// (~6 MiB of the ~8 MiB total at Yggdrasil's 131070-byte quantum). CoDel
+// still limits standing queues at dequeue.
 
 /// Total queued bytes are capped at `quantum * this`.
 const DEFAULT_PACKET_QUEUE_MAX_BYTES_MULTIPLIER: u64 = 64;
 /// A single flow's queued bytes are capped at `quantum * this`.
-const DEFAULT_PACKET_QUEUE_PER_FLOW_MULTIPLIER: u64 = 16;
+const DEFAULT_PACKET_QUEUE_PER_FLOW_MULTIPLIER: u64 = 48;
 /// Fallback quantum when constructed with `0` (matches Go's default message size).
 const DEFAULT_MAX_MESSAGE_SIZE: u64 = 1024 * 1024;
 
@@ -414,17 +408,14 @@ impl PacketQueue {
         }
 
         loop {
-            let serveable = self
-                .flows
-                .get(&key)
-                .and_then(|f| f.infos.front().map(|head| head.size <= f.deficit))
-                .unwrap_or(false);
-            if serveable {
-                if let Some(info) = self.drop_from(key) {
-                    if let Some(flow) = self.flows.get_mut(&key) {
-                        flow.deficit -= info.size;
+            if let Some(flow) = self.flows.get_mut(&key) {
+                if let Some(head) = flow.infos.front() {
+                    if head.size <= flow.deficit {
+                        // Charge before drop_from clamps leftover credit. A large
+                        // packet can require more than four rounds to become eligible.
+                        flow.deficit -= head.size;
+                        return self.drop_from(key);
                     }
-                    return Some(info);
                 }
             }
             idx += 1;
@@ -550,41 +541,25 @@ impl PacketQueue {
     }
 }
 
-/// DeliveryQueue manages the packet queue with receive-ready counting.
-/// Packets are queued when no reader is waiting, and sent directly when a
-/// reader is ready. The queue is guarded by a sync mutex because every
-/// critical section is short and contains no `.await`.
+/// A notification carries no packet ownership. Cancelling a read leaves all
+/// packets in the bounded queue for the next reader.
 pub(crate) struct DeliveryQueue {
     /// The underlying packet queue.
     queue: std::sync::Mutex<PacketQueue>,
-    /// Number of readers waiting (atomic for lock-free check).
-    recv_ready: AtomicUsize,
+    ready: tokio::sync::Notify,
 }
 
 impl DeliveryQueue {
     pub fn new(quantum: u64) -> Arc<Self> {
         Arc::new(Self {
             queue: std::sync::Mutex::new(PacketQueue::new(quantum)),
-            recv_ready: AtomicUsize::new(0),
+            ready: tokio::sync::Notify::new(),
         })
     }
 
-    /// Attempt to deliver a packet. Returns Some(packet) if a reader is waiting
-    /// (in which case the caller should send it via channel), or None if the
-    /// packet was queued (or dropped due to age).
-    pub fn deliver(&self, packet: TrafficPacket) -> Option<TrafficPacket> {
-        // Fast path: check if a reader is waiting
-        if self.recv_ready.load(Ordering::Acquire) > 0 {
-            // Decrement recv_ready and return packet for immediate send
-            self.recv_ready.fetch_sub(1, Ordering::AcqRel);
-            return Some(packet);
-        }
-
-        // Slow path: queue the packet. Overload is handled by CoDel at dequeue
-        // (`pop_codel`); `push` only enforces the hard byte caps.
-        let mut queue = self.queue.lock().unwrap();
-        queue.push(packet);
-        None
+    pub fn deliver(&self, packet: TrafficPacket) {
+        self.queue.lock().unwrap().push(packet);
+        self.ready.notify_one();
     }
 
     /// Get the current number of bytes queued (snapshot).
@@ -592,18 +567,17 @@ impl DeliveryQueue {
         self.queue.lock().unwrap().size()
     }
 
-    /// Called by read_from() before waiting on channel. Returns Some(packet)
-    /// if one is already queued, or None if the reader should wait (recv_ready incremented).
-    pub fn try_pop_or_wait(&self) -> Option<TrafficPacket> {
-        let mut queue = self.queue.lock().unwrap();
-
-        if let Some(packet) = queue.pop_codel(std::time::Instant::now()) {
-            // Packet was queued, return it immediately
-            Some(packet)
-        } else {
-            // No packet queued, increment recv_ready to signal we're waiting
-            self.recv_ready.fetch_add(1, Ordering::AcqRel);
-            None
+    pub async fn recv(&self) -> TrafficPacket {
+        loop {
+            // Register before checking: two concurrent readers must not miss
+            // two notifications coalescing into one stored permit.
+            let ready = self.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(packet) = self.queue.lock().unwrap().pop_codel(Instant::now()) {
+                return packet;
+            }
+            ready.await;
         }
     }
 }
@@ -620,6 +594,36 @@ mod tests {
             dest: [dst; 32],
             watermark: u64::MAX,
             payload: payload.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_reader_cannot_steal_or_reorder_packets() {
+        let queue = DeliveryQueue::new(131070);
+        {
+            let cancelled = queue.recv();
+            tokio::pin!(cancelled);
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => panic!("empty queue returned a packet"),
+                _ = std::future::ready(()) => queue.deliver(make_packet(1, 2, b"first")),
+            }
+        }
+        queue.deliver(make_packet(1, 2, b"second"));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(queue.recv().await.payload, b"first");
+            assert_eq!(queue.recv().await.payload, b"second");
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn one_mesh_window_with_headers_survives_a_burst() {
+        let mut queue = PacketQueue::new(65535 * 2);
+        for n in 0..65 {
+            queue.push(make_packet(1, 2, &[n; 65535]));
+        }
+        for n in 0..65 {
+            assert_eq!(queue.pop().unwrap().payload[0], n);
         }
     }
 

@@ -53,12 +53,12 @@ struct PendingConnect {
 /// which the dialing side sees as an instant "connection refused". A pool
 /// lets concurrent handshakes proceed in parallel; every established socket
 /// moves to the accept queue and is replaced with a fresh listener.
-/// Cost: each socket preallocates two TCP buffers (16 MiB per listener).
+/// Cost: each socket preallocates two TCP buffers (32 MiB per listener).
 const LISTEN_POOL: usize = 8;
 
 // Allow more in-flight data over higher-latency mesh paths while keeping the
 // memory used by each socket and the listener pool bounded.
-const TCP_BUFFER_SIZE: usize = 1024 * 1024;
+const TCP_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
 /// Reap a listen-pool socket whose handshake never completed after this long.
 const SYN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
