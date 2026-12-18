@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Mesh delivery now uses one bounded queue so a cancelled read cannot steal a packet. Each node pair can buffer about 6 MiB within the existing 8 MiB total per queue. Yggstack reserves 2 MiB per TCP direction, or 32 MiB for eight listening sockets.
+- TCP mux accounts for the peer's window before opening a stream. Automatic windows start at 2 MiB and can grow to 4 MiB. Partial WSS pool failures trigger background replenishment.
+- Updated v3 peers preserve replies after request EOF on dedicated TCP connections, including mux overflow. Plain HTTP requests on one proxy connection reuse the same upstream while the destination and route match.
+- Non-DNS SOCKS UDP associations keep a stable source port per destination and can receive multiple replies. Busy UDP socket pools no longer block unrelated datagrams. Legacy timeout markers stay inside the tunnel.
 - Mesh TCP forwarders now deliver replies after the client half-closes its request. Stopping a listener releases its port and pending sockets. Idle mesh shutdown no longer waits for the packet reader timeout.
 - Mesh startup resolves up to four peers at once and registers them in configuration order. Compose passes `BIBA_YB_MESH_FORWARD_PORT` to the mesh sidecar.
 - The HTTP proxy routes each request on a persistent connection separately, including pipelined requests and bracketed IPv6 destinations. Fragmented health requests stay local. Desktop recovery probes have bounded response times.

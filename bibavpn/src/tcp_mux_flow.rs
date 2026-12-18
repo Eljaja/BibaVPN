@@ -30,7 +30,8 @@ const OPEN_CREDIT: u8 = 0x20;
 // Set on a credit OPEN to request confirmation. Alone, it acknowledges TCP connect.
 const OPEN_CONFIRM: u8 = 0x40;
 const MAX_STREAMS: usize = 256;
-// Logical DATA allowance reserved before OPEN: 64/32/16 streams at 1/2/4 MiB.
+// Before OPEN the client reserves the larger of the two advertised windows.
+// Growth is client-initiated so it cannot consume unaccounted server capacity.
 // Each received slice retains at most twice its logical size (see compaction below),
 // so total backing is bounded by 128MiB, plus bounded queue metadata. A dequeue
 // does not return credit: both its Flow reservation and bytes live through write_all.
@@ -56,6 +57,14 @@ const MAX_PEER_WINDOW: u32 = 16 * 1024 * 1024;
 const CAP_MAGIC: &[u8; 4] = b"BFC1";
 // Advertise before the ordinary kind-2 ACK. Older clients ignore unknown kinds.
 const CAP_CONNECT: u8 = 3;
+// These ACKs also imply connect confirmation. A fixed server can still accept a
+// larger client receive window. Only a client that saw one of these may send GROW.
+const CAP_GROW_FIXED: u8 = 4;
+const CAP_GROW_ADAPTIVE: u8 = 5;
+const GROW: u8 = 0x80;
+const CLIENT_RX: u8 = 1;
+const SERVER_RX: u8 = 2;
+const GROW_INTERVAL: Duration = Duration::from_millis(500);
 
 fn capability(kind: u8, local_window: u32) -> Vec<u8> {
     let mut bytes = CAP_MAGIC.to_vec();
@@ -78,29 +87,70 @@ enum Negotiation {
     Legacy,
     Credit(u32),
     ConfirmedCredit(u32),
+    Grow { window: u32, adaptive: bool },
+}
+
+impl Negotiation {
+    fn window(self) -> Option<u32> {
+        match self {
+            Self::Credit(window) | Self::ConfirmedCredit(window) | Self::Grow { window, .. } => {
+                Some(window)
+            }
+            Self::Pending | Self::Legacy => None,
+        }
+    }
+}
+
+enum Growth {
+    Disabled,
+    Measuring { since: Instant, bytes: u32, mask: u8 },
+    AwaitingGrant,
+    Server,
+}
+
+struct SendState {
+    limit: u32,
+    available: u32,
 }
 
 struct ReceiveState {
     queue: VecDeque<Bytes>,
     bytes: usize,
     credit: u32,
+    limit: u32,
+    growth: Growth,
+    // Held through pending connect, both pumps and queued output, including growth.
+    reservation: OwnedSemaphorePermit,
     awaiting_confirmation: bool,
     fin: bool,
+}
+
+impl ReceiveState {
+    fn reserve_growth(&mut self, budget: &Arc<Semaphore>, grow_local: bool) -> bool {
+        let extra = (MAX_ADAPTIVE_WINDOW as usize).saturating_sub(self.reservation.num_permits());
+        if extra != 0 {
+            let Ok(permit) = budget.clone().try_acquire_many_owned(extra as u32) else {
+                return false;
+            };
+            self.reservation.merge(permit);
+        }
+        if grow_local {
+            self.credit += MAX_ADAPTIVE_WINDOW - self.limit;
+            self.limit = MAX_ADAPTIVE_WINDOW;
+        }
+        true
+    }
 }
 
 struct Flow {
     epoch: u64,
     negotiated: bool,
-    send_limit: u32,
-    receive_limit: u32,
-    send_available: StdMutex<u32>,
+    send: StdMutex<SendState>,
     send_ready: Notify,
     receive: StdMutex<ReceiveState>,
     receive_ready: Notify,
     cancelled: watch::Sender<bool>,
     output_valid: AtomicBool,
-    // Held through pending connect, both pumps, and any outstanding output records.
-    _reservation: OwnedSemaphorePermit,
 }
 
 impl Flow {
@@ -109,26 +159,30 @@ impl Flow {
         peer_window: Option<u32>,
         local_window: u32,
         reservation: OwnedSemaphorePermit,
+        growth: Growth,
     ) -> Arc<Self> {
         let limit = peer_window.unwrap_or(0);
         Arc::new(Self {
             epoch,
             negotiated: peer_window.is_some(),
-            send_limit: limit,
-            receive_limit: local_window,
-            send_available: StdMutex::new(limit),
+            send: StdMutex::new(SendState {
+                limit,
+                available: limit,
+            }),
             send_ready: Notify::new(),
             receive: StdMutex::new(ReceiveState {
                 queue: VecDeque::new(),
                 bytes: 0,
                 credit: local_window,
+                limit: local_window,
+                growth,
+                reservation,
                 awaiting_confirmation: false,
                 fin: false,
             }),
             receive_ready: Notify::new(),
             cancelled: watch::channel(false).0,
             output_valid: AtomicBool::new(true),
-            _reservation: reservation,
         })
     }
 
@@ -176,7 +230,7 @@ impl Flow {
         }
         if !payload.is_empty() {
             if payload.len() > state.credit as usize
-                || state.bytes.saturating_add(payload.len()) > self.receive_limit as usize
+                || state.bytes.saturating_add(payload.len()) > state.limit as usize
                 || state.queue.len() >= MAX_QUEUED_RECORDS
             {
                 bail!("mux receive window exceeded");
@@ -226,7 +280,7 @@ impl Flow {
             receive.credit = receive
                 .credit
                 .checked_add(amount)
-                .filter(|credit| *credit <= self.receive_limit)
+                .filter(|credit| *credit <= receive.limit)
                 .context("mux receive credit overflow")?;
         }
         // Publication can be consumed immediately on another worker. Its allowance
@@ -239,22 +293,22 @@ impl Flow {
         Ok(())
     }
 
-    fn add_credit(&self, payload: &[u8]) -> anyhow::Result<()> {
+    fn add_credit(&self, payload: &[u8]) -> anyhow::Result<u32> {
         if !self.negotiated {
-            return Ok(());
+            return Ok(0);
         }
         if payload.len() != 4 {
             bail!("malformed mux credit");
         }
         let amount = u32::from_be_bytes(payload.try_into().unwrap());
-        let mut available = self.send_available.lock().unwrap();
-        if amount == 0 || amount > self.send_limit - *available {
+        let mut send = self.send.lock().unwrap();
+        if amount == 0 || amount > send.limit - send.available {
             bail!("invalid mux credit increment");
         }
-        *available += amount;
-        drop(available);
+        send.available += amount;
+        drop(send);
         self.send_ready.notify_one();
-        Ok(())
+        Ok(amount)
     }
 
     async fn take_credit(&self, requested: usize) -> usize {
@@ -264,10 +318,10 @@ impl Flow {
         loop {
             let ready = self.send_ready.notified();
             {
-                let mut available = self.send_available.lock().unwrap();
-                if *available > 0 {
-                    let amount = requested.min(*available as usize);
-                    *available -= amount as u32;
+                let mut send = self.send.lock().unwrap();
+                if send.available > 0 {
+                    let amount = requested.min(send.available as usize);
+                    send.available -= amount as u32;
                     return amount;
                 }
             }
@@ -373,7 +427,9 @@ impl Endpoint {
         }
         let local = self.cfg.mux_window_mib.bytes();
         match state {
-            Negotiation::Credit(peer) | Negotiation::ConfirmedCredit(peer) => {
+            Negotiation::Credit(peer)
+            | Negotiation::ConfirmedCredit(peer)
+            | Negotiation::Grow { window: peer, .. } => {
                 tracing::info!(
                     target: "bibavpn_mux",
                     credit_negotiated = true,
@@ -410,13 +466,89 @@ impl Endpoint {
         changed
     }
 
+    fn admission_bytes(&self, peer: Option<u32>) -> u32 {
+        let local = self.cfg.mux_window_mib.bytes();
+        if self.client {
+            local.max(peer.unwrap_or_default())
+        } else {
+            local
+        }
+    }
+
+    // Measure bytes written to the local socket or acknowledged by the peer. The
+    // client alone initiates growth and charges the larger prospective window
+    // before notifying the server, just as it does for concurrent OPENs.
+    fn record_progress(&self, sid: u32, flow: &Arc<Flow>, amount: u32) -> anyhow::Result<()> {
+        if !self.client || amount == 0 {
+            return Ok(());
+        }
+        let mut state = flow.receive.lock().unwrap();
+        let Growth::Measuring { since, bytes, mask } = &mut state.growth else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now.duration_since(*since) > GROW_INTERVAL {
+            *since = now;
+            *bytes = 0;
+        }
+        *bytes += amount;
+        if *bytes < MUX_INITIAL_WINDOW {
+            return Ok(());
+        }
+        *bytes = 0;
+        *since = now;
+        let mask = *mask;
+        if !state.reserve_growth(&self.receive_budget, mask & CLIENT_RX != 0) {
+            return Ok(());
+        }
+        state.growth = if mask & SERVER_RX != 0 {
+            Growth::AwaitingGrant
+        } else {
+            Growth::Disabled
+        };
+        drop(state);
+        self.control(sid, GROW, vec![mask], Some(flow.clone()))
+    }
+
+    // CLIENT_RX grants credit immediately. SERVER_RX requests a grant, usable
+    // only after the server reserves its own memory and echoes that bit alone.
+    fn handle_growth(&self, sid: u32, flow: &Arc<Flow>, mask: u8) -> anyhow::Result<()> {
+        let mut state = flow.receive.lock().unwrap();
+        let grant = match state.growth {
+            Growth::AwaitingGrant if mask == SERVER_RX => false,
+            Growth::Server if mask != 0 && mask & !(CLIENT_RX | SERVER_RX) == 0 => {
+                if mask & SERVER_RX != 0 && !self.cfg.mux_window_mib.adaptive {
+                    bail!("cannot grow a fixed mux window");
+                }
+                mask & SERVER_RX != 0 && state.reserve_growth(&self.receive_budget, true)
+            }
+            _ => bail!("unexpected mux growth"),
+        };
+        state.growth = Growth::Disabled;
+        drop(state);
+        if self.client || mask & CLIENT_RX != 0 {
+            let mut send = flow.send.lock().unwrap();
+            if send.limit != MUX_INITIAL_WINDOW {
+                bail!("invalid initial mux window for growth");
+            }
+            send.available += MAX_ADAPTIVE_WINDOW - MUX_INITIAL_WINDOW;
+            send.limit = MAX_ADAPTIVE_WINDOW;
+            drop(send);
+            flow.send_ready.notify_one();
+        }
+        if grant {
+            self.control(sid, GROW, vec![SERVER_RX], Some(flow.clone()))?;
+        }
+        Ok(())
+    }
+
     /// Cheap, advisory admission/load snapshot. Reservations include retired flows
     /// still retained by queued output, so they count until their memory is released.
     pub(super) fn load(&self) -> Option<(bool, usize, usize)> {
         if self.closed.load(Ordering::Acquire) || self.output.is_closed() {
             return None;
         }
-        let window = self.cfg.mux_window_mib.bytes() as usize;
+        let window = self.admission_bytes(self.negotiation.borrow().window()) as usize;
         let available = self.receive_budget.available_permits();
         let reserved = (RECEIVE_BUDGET - available).div_ceil(window);
         let full = available < window || self.streams.lock().unwrap().len() >= MAX_STREAMS;
@@ -440,13 +572,28 @@ impl Endpoint {
         let reservation = self
             .receive_budget
             .clone()
-            .try_acquire_many_owned(self.cfg.mux_window_mib.bytes())
+            .try_acquire_many_owned(self.admission_bytes(peer_window))
             .map_err(|_| anyhow::Error::new(MuxSessionFull))?;
+        let growth = match (self.client, peer_window, *self.negotiation.borrow()) {
+            (true, Some(_), Negotiation::Grow { adaptive, .. })
+                if adaptive || self.cfg.mux_window_mib.adaptive =>
+            {
+                Growth::Measuring {
+                    since: Instant::now(),
+                    bytes: 0,
+                    mask: (u8::from(self.cfg.mux_window_mib.adaptive) * CLIENT_RX)
+                        | (u8::from(adaptive) * SERVER_RX),
+                }
+            }
+            (false, Some(_), Negotiation::Credit(_)) => Growth::Server,
+            _ => Growth::Disabled,
+        };
         let flow = Flow::new(
             self.next_epoch.fetch_add(1, Ordering::Relaxed),
             peer_window,
             self.cfg.mux_window_mib.bytes(),
             reservation,
+            growth,
         );
         streams.insert(sid, flow.clone());
         Ok(flow)
@@ -530,7 +677,9 @@ impl Endpoint {
         let mut state = self.negotiation.subscribe();
         loop {
             match *state.borrow_and_update() {
-                Negotiation::Credit(window) | Negotiation::ConfirmedCredit(window) => {
+                Negotiation::Credit(window)
+                | Negotiation::ConfirmedCredit(window)
+                | Negotiation::Grow { window, .. } => {
                     return Some(window);
                 }
                 Negotiation::Legacy => return None,
@@ -568,7 +717,11 @@ impl Endpoint {
                 return Err(MuxWriterStopped.into());
             }
             if confirmation.is_some()
-                && (window.is_none() || !matches!(*self.negotiation.borrow(), Negotiation::ConfirmedCredit(_)))
+                && (window.is_none()
+                    || !matches!(
+                        *self.negotiation.borrow(),
+                        Negotiation::ConfirmedCredit(_) | Negotiation::Grow { .. }
+                    ))
             {
                 return Err(MuxConfirmationUnsupported.into());
             }
@@ -679,8 +832,11 @@ impl Endpoint {
                 flow.consumed(len);
                 if flow.negotiated {
                     pending_credit += len as u32;
-                    let empty = flow.receive.lock().unwrap().queue.is_empty();
-                    if pending_credit >= flow.receive_limit / 8 || empty {
+                    let publish = {
+                        let state = flow.receive.lock().unwrap();
+                        pending_credit >= state.limit / 8 || state.queue.is_empty()
+                    };
+                    if publish {
                         flow.publish_credit(pending_credit, || {
                             self.control(
                                 sid,
@@ -689,6 +845,7 @@ impl Endpoint {
                                 Some(flow.clone()),
                             )
                         })?;
+                        self.record_progress(sid, &flow, pending_credit)?;
                         pending_credit = 0;
                     }
                 }
@@ -728,18 +885,33 @@ impl Endpoint {
         let payload = payload.into();
         if flags == MUX_FLAG_WIN && sid == 0 {
             if self.client {
-                if let Some(window) = parse_capability(&payload, CAP_CONNECT) {
+                if let Some(window) = parse_capability(&payload, CAP_GROW_ADAPTIVE)
+                    .filter(|window| *window == MUX_INITIAL_WINDOW)
+                {
+                    self.settle_negotiation_if_pending(Negotiation::Grow {
+                        window,
+                        adaptive: true,
+                    });
+                } else if let Some(window) = parse_capability(&payload, CAP_GROW_FIXED) {
+                    self.settle_negotiation_if_pending(Negotiation::Grow {
+                        window,
+                        adaptive: false,
+                    });
+                } else if let Some(window) = parse_capability(&payload, CAP_CONNECT) {
                     self.settle_negotiation_if_pending(Negotiation::ConfirmedCredit(window));
                 } else if let Some(window) = parse_capability(&payload, 2) {
                     self.settle_negotiation_if_pending(Negotiation::Credit(window));
                 }
             } else if let Some(window) = parse_capability(&payload, 1) {
-                let was_pending = matches!(*self.negotiation.borrow(), Negotiation::Pending);
-                self.negotiation.send_replace(Negotiation::Credit(window));
-                if was_pending {
-                    self.on_negotiation_settled(Negotiation::Credit(window));
+                if !self.settle_negotiation_if_pending(Negotiation::Credit(window)) {
+                    return Ok(());
                 }
-                for kind in [CAP_CONNECT, 2] {
+                let growth = if self.cfg.mux_window_mib.adaptive {
+                    CAP_GROW_ADAPTIVE
+                } else {
+                    CAP_GROW_FIXED
+                };
+                for kind in [growth, CAP_CONNECT, 2] {
                     self.control(
                         0,
                         MUX_FLAG_WIN,
@@ -752,7 +924,7 @@ impl Endpoint {
         }
         if flags & MUX_FLAG_OPEN != 0 && !self.client {
             let confirm = flags & OPEN_CONFIRM != 0;
-            if confirm && flags != (MUX_FLAG_OPEN | OPEN_CREDIT | OPEN_CONFIRM) {
+            if flags & GROW != 0 || (confirm && flags != (MUX_FLAG_OPEN | OPEN_CREDIT | OPEN_CONFIRM)) {
                 self.control(sid, MUX_FLAG_RST, Vec::new(), self.get(sid))?;
                 return Ok(());
             }
@@ -825,7 +997,8 @@ impl Endpoint {
             | MUX_FLAG_RST
             | MUX_FLAG_WIN
             | OPEN_CREDIT
-            | OPEN_CONFIRM;
+            | OPEN_CONFIRM
+            | GROW;
         static FLAGS_LOG: crate::log_ratelimit::LogEvery =
             crate::log_ratelimit::LogEvery::new(8, 64);
         if (flags == 0 || flags & !KNOWN != 0) && FLAGS_LOG.should_emit() {
@@ -842,7 +1015,13 @@ impl Endpoint {
             self.remove(sid, flow.epoch);
             return Ok(());
         }
-        let result = if flags & OPEN_CONFIRM != 0 {
+        let result = if flags & GROW != 0 {
+            if flags == GROW && payload.len() == 1 {
+                self.handle_growth(sid, &flow, payload[0])
+            } else {
+                Err(anyhow::anyhow!("malformed mux growth"))
+            }
+        } else if flags & OPEN_CONFIRM != 0 {
             if self.client && flags == OPEN_CONFIRM && payload.is_empty() {
                 flow.confirm()
             } else {
@@ -852,6 +1031,7 @@ impl Endpoint {
             Err(anyhow::anyhow!("mixed mux WIN flags"))
         } else if flags == MUX_FLAG_WIN {
             flow.add_credit(&payload)
+                .and_then(|amount| self.record_progress(sid, &flow, amount))
         } else if flags & MUX_FLAG_DATA != 0 || flags & MUX_FLAG_CLOSE != 0 {
             let data = if flags & MUX_FLAG_DATA != 0 {
                 payload
@@ -938,7 +1118,7 @@ impl Endpoint {
                     match command {
                         Output::Pong(payload) => sink.feed(Message::Pong(payload)).await?,
                         Output::Record(command) => {
-                            if command.flags != MUX_FLAG_DATA && command.flags != MUX_FLAG_WIN {
+                            if !matches!(command.flags, MUX_FLAG_DATA | MUX_FLAG_WIN | GROW) {
                                 if !self.client {
                                     maybe_server_ack_and_rtt_mask(self.timing).await;
                                 }
@@ -1151,11 +1331,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn asymmetric_receive_window_reserves_local_bytes_and_limits_peer_credit() {
+    async fn asymmetric_admission_reserves_larger_window_without_changing_credit() {
         for (local_mib, peer_bytes, admitted) in [
-            (1, 4194304, 64),
+            (1, 4194304, 16),
             (2, 1048576, 32),
-            (3, 4194304, 21),
+            (3, 4194304, 16),
             (4, 1048576, 16),
         ] {
             let mut cfg = config();
@@ -1187,6 +1367,164 @@ mod tests {
             drop(data);
             drop(flow);
             assert!(endpoint.allocate(1000, Some(peer_bytes)).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn seventeenth_asymmetric_socks_stream_falls_back_before_open() {
+        for kind in [CAP_CONNECT, CAP_GROW_FIXED] {
+            let mut cfg = config();
+            cfg.mux_window_mib = MuxWindow::try_from(1).unwrap();
+            let client = Endpoint::new(true, cfg, ServerWsOutTiming::default());
+            client
+                .dispatch(0, MUX_FLAG_WIN, capability(kind, 4 * MIB), Duration::ZERO)
+                .await
+                .unwrap();
+            let mut output = client.output_rx.lock().unwrap().take().unwrap();
+            let mut held = Vec::new();
+            for sid in 1..=16 {
+                let (app, local) = tokio::io::duplex(64);
+                let mut prefix = Vec::new();
+                let open = client.open_stream(
+                    local,
+                    "example.test",
+                    80,
+                    &mut prefix,
+                    Some((ConnectReply::Socks5, Duration::from_secs(1))),
+                );
+                tokio::pin!(open);
+                assert!(open.as_mut().now_or_never().is_none());
+                let Output::Record(record) = output.try_recv().unwrap() else {
+                    panic!("expected OPEN");
+                };
+                assert_eq!(record.sid, sid);
+                assert_eq!(record.flags, MUX_FLAG_OPEN | OPEN_CREDIT | OPEN_CONFIRM);
+                client.dispatch(sid, OPEN_CONFIRM, vec![], Duration::ZERO).await.unwrap();
+                open.await.map_err(|failure| failure.err).unwrap();
+                held.push(app);
+            }
+            assert!(client.load().unwrap().0);
+            let (mut app, local) = tokio::io::duplex(64);
+            let mut prefix = b"untouched".to_vec();
+            let mut failure = client
+                .open_stream(
+                    local,
+                    "example.test",
+                    80,
+                    &mut prefix,
+                    Some((ConnectReply::Socks5, Duration::from_secs(1))),
+                )
+                .await
+                .unwrap_err();
+            assert!(failure.err.is::<MuxSessionFull>());
+            assert!(output.try_recv().is_err());
+            assert_eq!(prefix, b"untouched");
+            failure.local.write_all(b"fallback").await.unwrap();
+            let mut received = [0; 8];
+            app.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"fallback");
+            client.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_flow_grows_only_negotiated_directions_and_preserves_credit_debt() {
+        let fixed = MuxWindow::try_from(2).unwrap();
+        let auto = MuxWindow::default();
+        for (local, remote, mask) in [
+            (auto, auto, CLIENT_RX | SERVER_RX),
+            (auto, fixed, CLIENT_RX),
+            (fixed, auto, SERVER_RX),
+            (fixed, fixed, 0),
+        ] {
+            let mut cfg = config();
+            cfg.mux_window_mib = local;
+            let client = Endpoint::new(true, cfg.clone(), ServerWsOutTiming::default());
+            cfg.mux_window_mib = remote;
+            let server = Endpoint::new(false, cfg, ServerWsOutTiming::default());
+            let mut requests = client.control_rx.lock().unwrap().take().unwrap();
+            let mut replies = server.control_rx.lock().unwrap().take().unwrap();
+            server
+                .dispatch(0, MUX_FLAG_WIN, capability(1, local.bytes()), Duration::ZERO)
+                .await
+                .unwrap();
+            while let Ok(Output::Record(ack)) = replies.try_recv() {
+                client.dispatch(0, ack.flags, ack.payload, Duration::ZERO).await.unwrap();
+            }
+            let c = client.allocate(1, client.peer_window(None).await).unwrap();
+            let s = server.allocate(1, Some(local.bytes())).unwrap();
+            assert_eq!(c.take_credit(2 * MIB as usize).await, 2 * MIB as usize);
+            assert_eq!(s.take_credit(13).await, 13);
+            c.enqueue(vec![0; 13], false).unwrap();
+            client
+                .dispatch(1, MUX_FLAG_WIN, MUX_INITIAL_WINDOW.to_be_bytes().to_vec(), Duration::ZERO)
+                .await
+                .unwrap();
+            if mask == 0 {
+                assert!(requests.try_recv().is_err());
+                continue;
+            }
+            let Output::Record(request) = requests.try_recv().unwrap() else {
+                panic!("expected growth request");
+            };
+            assert_eq!((request.flags, request.payload.as_slice()), (GROW, &[mask][..]));
+            assert_eq!(c.send.lock().unwrap().limit, MUX_INITIAL_WINDOW);
+            assert_eq!(client.receive_budget.available_permits(), RECEIVE_BUDGET - 4 * MIB as usize);
+            server.dispatch(1, request.flags, request.payload, Duration::ZERO).await.unwrap();
+            if remote.adaptive {
+                let Output::Record(grant) = replies.try_recv().unwrap() else {
+                    panic!("expected growth grant");
+                };
+                assert_eq!((grant.flags, grant.payload.as_slice()), (GROW, &[SERVER_RX][..]));
+                client.dispatch(1, grant.flags, grant.payload, Duration::ZERO).await.unwrap();
+            }
+            assert!(replies.try_recv().is_err());
+            let client_limit = if local.adaptive { 4 * MIB } else { 2 * MIB };
+            let server_limit = if remote.adaptive { 4 * MIB } else { 2 * MIB };
+            assert_eq!(c.receive.lock().unwrap().credit, client_limit - 13);
+            assert_eq!(s.send.lock().unwrap().available, client_limit - 13);
+            assert_eq!(s.receive.lock().unwrap().credit, server_limit);
+            assert_eq!(c.send.lock().unwrap().available, server_limit);
+            assert!(c.add_credit(&1u32.to_be_bytes()).is_err());
+            assert!(client.handle_growth(1, &c, SERVER_RX).is_err());
+            assert!(server.handle_growth(1, &s, mask).is_err());
+            assert_eq!(server.receive_budget.available_permits(), RECEIVE_BUDGET - server_limit as usize);
+            drop(request.flow);
+            client.shutdown();
+            server.shutdown();
+            drop((c, s));
+            assert_eq!(client.receive_budget.available_permits(), RECEIVE_BUDGET);
+            assert_eq!(server.receive_budget.available_permits(), RECEIVE_BUDGET);
+        }
+    }
+
+    #[tokio::test]
+    async fn growth_requires_fast_progress_spare_capacity_and_new_peer() {
+        for kind in [CAP_CONNECT, CAP_GROW_ADAPTIVE] {
+            let client = endpoint(true);
+            let mut requests = client.control_rx.lock().unwrap().take().unwrap();
+            client
+                .dispatch(0, MUX_FLAG_WIN, capability(kind, MUX_INITIAL_WINDOW), Duration::ZERO)
+                .await
+                .unwrap();
+            let flow = client.allocate(1, Some(MUX_INITIAL_WINDOW)).unwrap();
+            client.record_progress(1, &flow, MIB).unwrap();
+            if let Growth::Measuring { since, .. } = &mut flow.receive.lock().unwrap().growth {
+                *since -= GROW_INTERVAL + Duration::from_secs(1);
+            }
+            client.record_progress(1, &flow, MIB).unwrap();
+            assert!(requests.try_recv().is_err());
+            for sid in 2..=32 {
+                client.allocate(sid, Some(MUX_INITIAL_WINDOW)).unwrap();
+            }
+            client.record_progress(1, &flow, MUX_INITIAL_WINDOW).unwrap();
+            assert!(requests.try_recv().is_err());
+            assert_eq!(flow.receive.lock().unwrap().limit, MUX_INITIAL_WINDOW);
+            assert!(client.remove(32, client.get(32).unwrap().epoch));
+            client.record_progress(1, &flow, MUX_INITIAL_WINDOW).unwrap();
+            assert_eq!(requests.try_recv().is_ok(), kind == CAP_GROW_ADAPTIVE);
+            assert_eq!(client.load().unwrap().0, kind == CAP_GROW_ADAPTIVE);
+            client.shutdown();
         }
     }
 
@@ -1595,7 +1933,7 @@ mod tests {
         assert_eq!(client.peer_window(None).await, Some(MUX_INITIAL_WINDOW));
         assert!(matches!(
             *client.negotiation.borrow(),
-            Negotiation::ConfirmedCredit(MUX_INITIAL_WINDOW)
+            Negotiation::Grow { window: MUX_INITIAL_WINDOW, adaptive: true }
         ));
         client.shutdown();
         server.shutdown();
@@ -1722,6 +2060,8 @@ mod tests {
                 open.await.unwrap_err()
             };
             assert!(!failure.err.is::<MuxConfirmationUnsupported>());
+            assert!(!failure.err.is::<MuxSessionFull>());
+            assert!(!failure.err.is::<MuxWriterStopped>());
             failure.local.write_all(b"failure").await.unwrap();
             let mut received = [0; 7];
             app.read_exact(&mut received).await.unwrap();
@@ -1744,7 +2084,7 @@ mod tests {
         let task =
             tokio::spawn(async move { running.run(ws, None, None, Duration::from_secs(1)).await });
         send_record(&mut peer, 0, MUX_FLAG_WIN, &capability(1, MUX_INITIAL_WINDOW)).await;
-        for kind in [CAP_CONNECT, 2] {
+        for kind in [CAP_GROW_ADAPTIVE, CAP_CONNECT, 2] {
             assert_eq!(
                 recv_record(&mut peer).await,
                 (0, MUX_FLAG_WIN, capability(kind, MUX_INITIAL_WINDOW))
@@ -2046,7 +2386,7 @@ mod tests {
             "the first stream receives negotiated credits"
         );
         assert_eq!(
-            client.get(1).unwrap().send_limit,
+            client.get(1).unwrap().send.lock().unwrap().limit,
             u32::from(server_mib) * 1048576
         );
         // The debug crypto fixture moves up to 20 MiB on a shared runner.

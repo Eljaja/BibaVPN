@@ -109,7 +109,8 @@ Match the token, PSK, WebSocket path (default `/ws`) and protocol domain (defaul
 
 | Setting | Options |
 | :--- | :--- |
-| Parallel sessions | `--ws-parallel` from `1` to `4` |
+| Parallel sessions | `--ws-parallel` from `1` to `4`. Missing sessions reconnect in the background while others serve traffic. |
+| TCP mux receive window | Omit for automatic growth from 2 to 4 MiB with compatible peers. Set `--mux-window-mib` to `1`, `2`, `3` or `4` for a fixed window on that endpoint. Larger windows leave room for fewer streams within the 64 MiB session budget. |
 | TLS | `--fingerprint`, `--tls-stack`, `--pin-cert` |
 | Padding and timing | `--stealth-profile`, `--pad-mode`, `--max-pad`, `--ws-jitter-min-ms`, `--ws-jitter-max-ms` |
 | Decoy traffic | `--decoy-max`, `--idle-decoy-secs` |

@@ -958,9 +958,8 @@ mod merge_tests {
         assert_eq!(
             local_client_options_from_json_str(BASE)
                 .unwrap()
-                .mux_window_mib
-                .bytes(),
-            1048576
+                .mux_window_mib,
+            crate::tcp_mux::MuxWindow::default()
         );
         for (value, bytes) in [(1, 1048576), (2, 2097152), (3, 3145728), (4, 4194304)] {
             let mut json: serde_json::Value = serde_json::from_str(BASE).unwrap();

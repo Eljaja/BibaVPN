@@ -315,7 +315,6 @@ mod tests {
         let snap = client_effective_config_snapshot(&opts, 1);
         assert!(!snap.psk);
         assert!(snap.reality);
-        assert_eq!(snap.mux_window_bytes, 1024 * 1024);
     }
 
     #[test]

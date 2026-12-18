@@ -3,6 +3,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -37,6 +38,22 @@ use crate::{read_padded_frame_borrow, read_padded_frame_into, write_padded_frame
 
 /// Max concurrent server-side UDP request tasks per mux session.
 const UDP_MUX_SERVER_MAX_INFLIGHT: usize = 512;
+
+// Reuse the v3 UDP_REQ/REP layout. An old server just echoes this opaque xid
+// once per request. A new server keeps a socket per association and destination.
+const ASSOCIATION_TAG: u64 = 0x4249_4241_0000_0000;
+const UDP_ASSOC_MAX_DESTINATIONS: usize = 256;
+const UDP_FLOW_QUEUE_CAP: usize = 32;
+const UDP_ASSOC_COMMAND_CAP: usize = 256;
+
+fn is_association(xid: u64) -> bool {
+    xid >> 32 == ASSOCIATION_TAG >> 32
+}
+
+struct ServerUdpFlow {
+    tx: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
+    task: tokio::task::AbortHandle,
+}
 
 /// Max outstanding client replies per mux session (bounded map growth).
 const UDP_MUX_CLIENT_PENDING_CAP: usize = 2048;
@@ -164,13 +181,15 @@ impl UdpSocketPool {
     }
 
     pub async fn lease(self: &Arc<Self>, v6: bool) -> anyhow::Result<UdpLease> {
-        let permit = self
-            .inner
-            .sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow::anyhow!("udp socket pool closed"))?;
+        let permit = self.inner.sem.clone().acquire_owned().await?;
+        self.lease_with_permit(v6, permit).await
+    }
+
+    async fn lease_with_permit(
+        &self,
+        v6: bool,
+        permit: OwnedSemaphorePermit,
+    ) -> anyhow::Result<UdpLease> {
         let sock = {
             let idle = if v6 {
                 &self.inner.v6_idle
@@ -290,10 +309,15 @@ impl UdpSockHolder {
         }
     }
 
-    /// Pooled sockets survive across requests, so replies from a source other than the
-    /// destination we just sent to may be leftovers from an earlier request.
-    fn is_pooled(&self) -> bool {
-        matches!(self, UdpSockHolder::Pooled(_))
+    // A silent destination must never make unrelated requests queue behind
+    // the global reuse pool. All sockets still count against the session cap.
+    async fn bind(pool: Option<&UdpSocketPool>, v6: bool) -> anyhow::Result<Self> {
+        if let Some(pool) = pool {
+            if let Ok(permit) = pool.inner.sem.clone().try_acquire_owned() {
+                return Ok(Self::Pooled(pool.lease_with_permit(v6, permit).await?));
+            }
+        }
+        Ok(Self::Ephemeral(bind_udp_for_family(v6).await?))
     }
 }
 
@@ -420,6 +444,55 @@ pub enum ClientUdpCmd {
         payload: Vec<u8>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
+    Datagram {
+        xid: u64,
+        dst_host: String,
+        dst_port: u16,
+        payload: Vec<u8>,
+        reply: mpsc::Sender<Vec<u8>>,
+        queued: tokio::time::Instant,
+        idle: Duration,
+        _slot: OwnedSemaphorePermit,
+    },
+}
+
+struct ClientUdpFlow {
+    reply: mpsc::Sender<Vec<u8>>,
+    active: tokio::time::Instant,
+    idle: Duration,
+}
+
+pub(crate) struct UdpAssociation {
+    driver: mpsc::Sender<ClientUdpCmd>,
+    xid: u64,
+    reply: mpsc::Sender<Vec<u8>>,
+    idle: Duration,
+    slots: Arc<Semaphore>,
+}
+
+impl UdpAssociation {
+    pub(crate) fn send(
+        &self,
+        dst_host: String,
+        dst_port: u16,
+        payload: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        if dst_port == 0 {
+            anyhow::bail!("invalid UDP destination port");
+        }
+        self.driver
+            .try_send(ClientUdpCmd::Datagram {
+                xid: self.xid,
+                dst_host,
+                dst_port,
+                payload,
+                reply: self.reply.clone(),
+                queued: tokio::time::Instant::now(),
+                idle: self.idle,
+                _slot: self.slots.clone().try_acquire_owned()?,
+            })
+            .context("queue UDP association datagram")
+    }
 }
 
 #[derive(Clone)]
@@ -428,6 +501,29 @@ pub struct UdpMuxHandle {
 }
 
 impl UdpMuxHandle {
+    pub(crate) fn associate(&self, idle: Duration) -> (UdpAssociation, mpsc::Receiver<Vec<u8>>) {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let (reply, rx) = mpsc::channel(UDP_FLOW_QUEUE_CAP);
+        let xid = ASSOCIATION_TAG | u64::from(NEXT.fetch_add(1, Ordering::Relaxed));
+        let association = UdpAssociation {
+            driver: self.tx.clone(),
+            xid,
+            reply,
+            idle,
+            slots: Arc::new(Semaphore::new(UDP_ASSOC_COMMAND_CAP)),
+        };
+        (association, rx)
+    }
+
+    pub(crate) fn request_id() -> u64 {
+        loop {
+            let xid = rand::random();
+            if !is_association(xid) {
+                return xid;
+            }
+        }
+    }
+
     pub fn forward(
         &self,
         xid: u64,
@@ -633,10 +729,11 @@ async fn connect_udp_mux_ws(
         cfg.psk.is_some(),
         "Biba v3 UDP mux requires --psk (or invite psk)"
     );
-    let tcp =
-        cfg.route.connect(&cfg.server_host, cfg.server_port)
-            .await
-            .with_context(|| format!("connect server {}:{}", cfg.server_host, cfg.server_port))?;
+    let tcp = cfg
+        .route
+        .connect(&cfg.server_host, cfg.server_port)
+        .await
+        .with_context(|| format!("connect server {}:{}", cfg.server_host, cfg.server_port))?;
     let domain = ServerName::try_from(cfg.sni.clone())?;
     let connector = tokio_rustls::TlsConnector::from(cfg.tls.clone());
     let tls = connector.connect(domain, tcp).await.context("tls")?;
@@ -663,9 +760,7 @@ async fn connect_udp_mux_ws(
         .context("websocket")?;
 
     if let Some(pk) = cfg.reality_public_key {
-        let short_id = cfg
-            .reality_short_id
-            .unwrap_or_else(rand::random::<[u8; 8]>);
+        let short_id = cfg.reality_short_id.unwrap_or_else(rand::random::<[u8; 8]>);
         crate::reality::reality_client_exchange_verify(&mut ws, &pk, &short_id, &cfg.token)
             .await
             .context("REALITY handshake (udp mux)")?;
@@ -793,6 +888,7 @@ where
 {
     let mut udp_adaptive = AdaptivePadState::default();
     let mut pending: HashMap<u64, PendingUdpEntry> = HashMap::new();
+    let mut flows = HashMap::<u64, ClientUdpFlow>::new();
     let (ws_tx, mut ws_rx) = ws.split();
     let ws_tx = Arc::new(Mutex::new(ws_tx));
     let mut bad_frames: u32 = 0;
@@ -814,10 +910,17 @@ where
                     shutdown = true;
                     break;
                 };
-                match cmd {
+                let (xid, dst_host, dst_port, payload) = match cmd {
                     ClientUdpCmd::Forward { xid, dst_host, dst_port, payload, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if is_association(xid) {
+                            let _ = reply.send(Err(anyhow::anyhow!("udp_mux_xid_collision")));
+                            continue;
+                        }
                         reclaim_closed_pending(&mut pending);
-                        if pending.len() >= UDP_MUX_CLIENT_PENDING_CAP {
+                        if pending.len() + flows.len() >= UDP_MUX_CLIENT_PENDING_CAP {
                             let _ = reply.send(Err(anyhow::anyhow!(
                                 "udp mux: too many pending replies (cap {})",
                                 UDP_MUX_CLIENT_PENDING_CAP
@@ -838,40 +941,51 @@ where
                                 e.insert(PendingUdpEntry { reply, dns_expect });
                             }
                         }
-                        let req = match encode_udp_req(xid, &dst_host, dst_port, &payload) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                if let Some(entry) = pending.remove(&xid) {
-                                    let _ = entry.reply.send(Err(e));
-                                }
-                                continue;
-                            }
-                        };
-                        let blob = match pack_tunnel_out(
-                            &crypto,
-                            cfg.max_pad,
-                            cfg.pad_mode,
-                            cfg.max_ws_binary,
-                            &req,
-                            &mut udp_adaptive,
-                        ) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                if let Some(entry) = pending.remove(&xid) {
-                                    let _ = entry.reply.send(Err(e));
-                                }
-                                continue;
-                            }
-                        };
-                        maybe_ws_send_jitter(cfg.send_jitter()).await;
-                        let mut g = ws_tx.lock().await;
-                        if let Err(e) = g.send(Message::Binary(Bytes::from(blob))).await {
-                            if let Some(entry) = pending.remove(&xid) {
-                                let _ = entry.reply.send(Err(anyhow::anyhow!(e)));
-                            }
-                            break;
-                        }
+                        (xid, dst_host, dst_port, payload)
                     }
+                    ClientUdpCmd::Datagram { xid, dst_host, dst_port, payload, reply, queued, idle, .. } => {
+                        if reply.is_closed() || queued.elapsed() >= idle {
+                            continue;
+                        }
+                        let at_cap = pending.len() + flows.len() >= UDP_MUX_CLIENT_PENDING_CAP;
+                        let now = tokio::time::Instant::now();
+                        match flows.entry(xid) {
+                            Entry::Occupied(mut entry) => {
+                                if !entry.get().reply.same_channel(&reply) {
+                                    continue;
+                                }
+                                entry.get_mut().active = now;
+                            }
+                            Entry::Vacant(entry) => {
+                                if at_cap {
+                                    continue;
+                                }
+                                entry.insert(ClientUdpFlow { reply, active: now, idle });
+                            }
+                        }
+                        (xid, dst_host, dst_port, payload)
+                    }
+                };
+                let blob = encode_udp_req(xid, &dst_host, dst_port, &payload).and_then(|req| {
+                    pack_tunnel_out(&crypto, cfg.max_pad, cfg.pad_mode, cfg.max_ws_binary,
+                        &req, &mut udp_adaptive)
+                });
+                let blob = match blob {
+                    Ok(blob) => blob,
+                    Err(e) => {
+                        if let Some(entry) = pending.remove(&xid) {
+                            let _ = entry.reply.send(Err(e));
+                        }
+                        continue;
+                    }
+                };
+                maybe_ws_send_jitter(cfg.send_jitter()).await;
+                let mut g = ws_tx.lock().await;
+                if let Err(e) = g.send(Message::Binary(Bytes::from(blob))).await {
+                    if let Some(entry) = pending.remove(&xid) {
+                        let _ = entry.reply.send(Err(anyhow::anyhow!(e)));
+                    }
+                    break;
                 }
             }
             msg = ws_rx.next() => {
@@ -902,6 +1016,23 @@ where
                             }
                         };
                         let (xid, sh, sp, pl) = rep;
+                        // Old servers use this sentinel for unanswered requests. A real
+                        // zero-length datagram with a valid source is still delivered.
+                        if sp == 0 && sh == "0.0.0.0" && pl.is_empty() {
+                            if let Some(entry) = pending.remove(&xid) {
+                                let _ = entry.reply.send(Err(anyhow::anyhow!("udp mux: reply timeout")));
+                            }
+                            continue;
+                        }
+                        if let Some(flow) = flows.get_mut(&xid) {
+                            if flow.active.elapsed() < flow.idle && !flow.reply.is_closed() {
+                                if let Ok(body) = crate::protocol::build_socks5_udp_datagram(&sh, sp, &pl) {
+                                    flow.active = tokio::time::Instant::now();
+                                    let _ = flow.reply.try_send(body);
+                                }
+                            }
+                            continue;
+                        }
                         let Some(entry) = pending.remove(&xid) else {
                             trace!("udp mux: reply for unknown xid {xid} (likely timed out client-side)");
                             continue;
@@ -928,9 +1059,24 @@ where
             }
             _ = reclaim_tick.tick() => {
                 reclaim_closed_pending(&mut pending);
+                let mut closed = Vec::new();
+                flows.retain(|&xid, flow| {
+                    if flow.reply.is_closed() || flow.active.elapsed() >= flow.idle {
+                        closed.push(xid);
+                        return false;
+                    }
+                    true
+                });
+                for xid in closed {
+                    // A tagged empty request to port zero closes only this association.
+                    let req = encode_udp_req(xid, "0.0.0.0", 0, &[])?;
+                    let blob = pack_tunnel_out(&crypto, cfg.max_pad, cfg.pad_mode,
+                        cfg.max_ws_binary, &req, &mut udp_adaptive)?;
+                    ws_tx.lock().await.send(Message::Binary(Bytes::from(blob))).await?;
+                }
                 #[cfg(test)]
                 {
-                    test_hooks::CLIENT_IDLE_PENDING.store(pending.len(), std::sync::atomic::Ordering::SeqCst);
+                    test_hooks::CLIENT_IDLE_PENDING.store(pending.len() + flows.len(), std::sync::atomic::Ordering::SeqCst);
                     test_hooks::CLIENT_IDLE_TICKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }
@@ -946,8 +1092,8 @@ where
     Ok(shutdown)
 }
 
-/// Server side: UDP over WebSocket after `UDP_MUX_OPEN`. Each request uses a dedicated UDP socket
-/// so replies attach to the correct `xid` (parallel requests to the same host no longer collide).
+/// Server side: keep tagged associations separate by mux, xid and destination.
+/// Untagged requests (including DNS) still get a single, independently matched reply.
 #[allow(clippy::too_many_arguments)]
 pub async fn bridge_ws_udp_mux_server<S>(
     ws: WebSocketStream<S>,
@@ -968,7 +1114,6 @@ pub async fn bridge_ws_udp_mux_server<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let udp_socket_pool = udp_socket_pool;
     let udp_adaptive = Arc::new(std::sync::Mutex::new(AdaptivePadState::default()));
     let ws_send_j = WsSendJitter {
         min_ms: ws_jitter_min_ms,
@@ -984,6 +1129,8 @@ where
     let ws_tx = Arc::new(Mutex::new(ws_sink));
     let mut bad_frames: u32 = 0;
     let mut session_tasks = JoinSet::new();
+    let mut flows = HashMap::<(u64, String, u16), ServerUdpFlow>::new();
+    let queued = Arc::new(Semaphore::new(UDP_MUX_SERVER_MAX_INFLIGHT));
     spawn_udp_mux_ping(
         &mut session_tasks,
         ws_tx.clone(),
@@ -1031,20 +1178,67 @@ where
                     }
                 };
 
-                let permit = sem
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("udp mux sem closed"))?;
+                let persistent = is_association(xid) && port != 53;
+                if persistent && port == 0 && host == "0.0.0.0" && payload.is_empty() {
+                    flows.retain(|(id, _, _), flow| {
+                        if *id == xid {
+                            flow.task.abort();
+                            return false;
+                        }
+                        true
+                    });
+                    continue;
+                }
+                let key = (xid, host, port);
+                let mut payload = payload;
+                if persistent {
+                    if let Some(flow) = flows.get(&key) {
+                        let Ok(slot) = queued.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        match flow.tx.try_send((payload, slot)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                            Err(mpsc::error::TrySendError::Closed((data, _))) => payload = data,
+                        }
+                    }
+                    flows.retain(|_, flow| !flow.tx.is_closed());
+                    if flows.keys().filter(|(id, _, _)| *id == xid).count()
+                        >= UDP_ASSOC_MAX_DESTINATIONS
+                    {
+                        continue;
+                    }
+                }
+                // Backpressure on one flow must not block reading other datagrams,
+                // control messages, or a Close from the multiplexed WebSocket.
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let (tx, mut more) = if persistent {
+                    let (tx, rx) =
+                        mpsc::channel::<(Vec<u8>, OwnedSemaphorePermit)>(UDP_FLOW_QUEUE_CAP);
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                let (host, flow_key) = if persistent {
+                    (key.1.clone(), Some(key))
+                } else {
+                    (key.1, None)
+                };
                 let ws_tx = ws_tx.clone();
                 let crypto = crypto.clone();
                 let udp_ad = udp_adaptive.clone();
                 let wsj = ws_send_j;
                 let server_out = server_out_timing;
-                let udp_pool = udp_socket_pool.clone();
+                // Never recycle a live association socket into another client's pool.
+                let udp_pool = if persistent {
+                    None
+                } else {
+                    udp_socket_pool.clone()
+                };
                 #[cfg(test)]
                 let worker_count = test_hooks::CountGuard::new(&test_hooks::SERVER_SESSION_TASKS);
-                session_tasks.spawn(async move {
+                let task = session_tasks.spawn(async move {
                     #[cfg(test)]
                     let _worker_count = worker_count;
                     let _permit = permit;
@@ -1053,8 +1247,13 @@ where
                         if addrs.is_empty() {
                             anyhow::bail!("no addr for {host}:{port}");
                         }
+                        let dns_query = if port == 53 {
+                            crate::domain_route::parse_dns_query(&payload)
+                        } else {
+                            None
+                        };
                         let mut last_err: Option<anyhow::Error> = None;
-                        for (i, dest) in addrs.iter().copied().enumerate() {
+                        'addresses: for (i, dest) in addrs.iter().copied().enumerate() {
                             if i > 0 {
                                 trace!(
                                     target: "bibavpn_udp",
@@ -1062,11 +1261,12 @@ where
                                     "udp mux server: resolve fallback"
                                 );
                             }
-                            let want_v6 = dest.is_ipv6();
-                            let mut holder = if let Some(ref pool) = udp_pool {
-                                UdpSockHolder::Pooled(pool.lease(want_v6).await?)
-                            } else {
-                                UdpSockHolder::Ephemeral(bind_udp_for_family(want_v6).await?)
+                            let mut holder = match UdpSockHolder::bind(udp_pool.as_deref(), dest.is_ipv6()).await {
+                                Ok(holder) => holder,
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    continue;
+                                }
                             };
                             {
                                 let sock = holder.sock_mut();
@@ -1079,81 +1279,52 @@ where
                             }
                             holder.mark_sent_awaiting_reply();
                             let mut rbuf = vec![0u8; 65535];
-                            // One deadline for the whole wait: dropping a stale reply from a
-                            // different source must not let an attacker extend the timeout.
-                            let deadline = tokio::time::Instant::now() + recv_timeout;
-                            let mut recv_timed_out = false;
-                            let recv_result = loop {
-                                let remaining =
-                                    deadline.saturating_duration_since(tokio::time::Instant::now());
-                                if remaining.is_zero() {
-                                    recv_timed_out = true;
-                                    break None;
+                            let mut deadline = tokio::time::Instant::now() + recv_timeout;
+                            // A socket error may justify retrying the initial packet on
+                            // another address. Never replay it after the flow advances.
+                            let mut initial = true;
+                            loop {
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Ok(());
                                 }
-                                match timeout(remaining, holder.sock_mut().recv_from(&mut rbuf)).await
-                                {
-                                    Ok(Ok((n, src))) => {
-                                        if holder.is_pooled() && src != dest {
-                                            // A recycled fd can still hold datagrams for the
-                                            // destination it served before this request.
-                                            trace!(
-                                                target: "bibavpn_udp",
-                                                %dest,
-                                                %src,
-                                                "udp mux server: drop pooled reply from unexpected source"
-                                            );
-                                            continue;
+                                let sock = holder.sock_mut();
+                                let (n, src) = tokio::select! {
+                                    _ = tokio::time::sleep_until(deadline) => return Ok(()),
+                                    packet = async { more.as_mut().unwrap().recv().await }, if more.is_some() => {
+                                        let Some((bytes, _slot)) = packet else { return Ok(()) };
+                                        sock.send_to(&bytes, dest).await.context("udp send")?;
+                                        initial = false;
+                                        deadline = tokio::time::Instant::now() + recv_timeout;
+                                        continue;
+                                    }
+                                    result = sock.recv_from(&mut rbuf) => match result {
+                                        Ok(pair) => pair,
+                                        Err(e) if initial => {
+                                            last_err = Some(e.into());
+                                            continue 'addresses;
                                         }
-                                        break Some((n, src));
+                                        Err(e) => return Err(e.into()),
                                     }
-                                    Ok(Err(e)) => {
-                                        last_err = Some(anyhow::Error::from(e));
-                                        break None;
-                                    }
-                                    Err(_) => {
-                                        recv_timed_out = true;
-                                        break None;
-                                    }
-                                }
-                            };
-                            let Some((n, src)) = recv_result else {
-                                if !recv_timed_out {
-                                    // Socket error: try the next resolved address.
+                                };
+                                // Wrong-source packets never extend a socket's lifetime.
+                                if src != dest {
                                     continue;
                                 }
-                                let rep_plain = encode_udp_rep(xid, "0.0.0.0", 0, &[])?;
-                                let mut wire = Vec::new();
-                                {
-                                    let mut g = udp_ad
-                                        .lock()
-                                        .map_err(|e| anyhow::anyhow!("udp adaptive: {e}"))?;
-                                    write_padded_frame_with_mode_state(
-                                        &mut wire,
-                                        &rep_plain,
-                                        max_pad,
-                                        pad_mode,
-                                        Some(&mut *g),
-                                    )
-                                    .context("pad rep")?;
+                                // Even the same resolver may send a duplicate after its
+                                // socket was recycled. Keep waiting for this transaction.
+                                if let Some((id, name)) = &dns_query {
+                                    let answer = &rbuf[..n];
+                                    if !answer.starts_with(&id.to_be_bytes()) ||
+                                        crate::domain_route::parse_dns_query(answer)
+                                            .is_some_and(|(_, qname)| qname != *name) {
+                                        continue;
+                                    }
                                 }
-                                let blob: Vec<u8> = crypto
-                                    .seal_server_to_client(&wire)
-                                    .context("seal s2c (udp mux)")?;
-                                if blob.len() > max_ws_binary {
-                                    anyhow::bail!("udp rep ws frame too large");
+                                initial = false;
+                                if !persistent {
+                                    holder.mark_reply_consumed();
                                 }
-                                maybe_server_ack_and_rtt_mask(server_out).await;
-                                maybe_ws_send_jitter(wsj).await;
-                                #[cfg(test)]
-                                test_hooks::maybe_block_ws_send().await;
-                                let mut g = ws_tx.lock().await;
-                                g.send(Message::Binary(Bytes::from(blob)))
-                                    .await
-                                    .context("ws send udp rep (timeout)")?;
-                                return Ok::<_, anyhow::Error>(());
-                            };
-                            {
-                                holder.mark_reply_consumed();
+                                deadline = tokio::time::Instant::now() + recv_timeout;
                                 let rep_plain = encode_udp_rep(
                                     xid,
                                     &src.ip().to_string(),
@@ -1188,7 +1359,9 @@ where
                                 g.send(Message::Binary(Bytes::from(blob)))
                                     .await
                                     .context("ws send udp rep")?;
-                                return Ok::<_, anyhow::Error>(());
+                                if !persistent {
+                                    return Ok::<_, anyhow::Error>(());
+                                }
                             }
                         }
                         Err(last_err.unwrap_or_else(|| {
@@ -1200,6 +1373,9 @@ where
                         error!(target: "bibavpn_udp", "udp mux server outbound: {e:#}");
                     }
                 });
+                if let (Some(key), Some(tx)) = (flow_key, tx) {
+                    flows.insert(key, ServerUdpFlow { tx, task });
+                }
             }
             Message::Ping(p) => {
                 let mut g = ws_tx.lock().await;
@@ -1946,56 +2122,259 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_empty_timeout_rep_reaches_client_pending() {
+    async fn association_queue_backpressure_is_local() {
+        let (tx, mut commands) = mpsc::channel(UDP_MUX_CMD_QUEUE_CAP);
+        let handle = UdpMuxHandle { tx };
+        let (a, _replies_a) = handle.associate(Duration::from_secs(30));
+        let (b, _replies_b) = handle.associate(Duration::from_secs(30));
+        for _ in 0..UDP_ASSOC_COMMAND_CAP {
+            a.send("127.0.0.1".into(), 1234, vec![]).unwrap();
+        }
+        assert!(a.send("127.0.0.1".into(), 1234, vec![]).is_err());
+        b.send("127.0.0.1".into(), 1234, vec![]).unwrap();
+        drop(commands.recv().await.unwrap());
+        a.send("127.0.0.1".into(), 1234, vec![]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn association_destination_limit_still_allows_existing_flows() {
         let _guard = test_hooks::server_stress_lock().await;
-        let (client_ws, server_ws) = ws_duplex_pair().await;
+        let (mut client, server) = ws_duplex_pair().await;
         let crypto = test_session_crypto();
-        let crypto_srv = crypto.clone();
-        let server = tokio::spawn(async move {
-            bridge_ws_udp_mux_server(
-                server_ws,
-                8,
-                4,
-                crypto_srv,
-                65_536,
-                0,
-                0,
-                0,
-                0,
-                0,
-                Duration::from_millis(20),
-                PadMode::Random,
-                ServerWsOutTiming::default(),
-                None,
+        let bridge = tokio::spawn(run_server_bridge(
+            server,
+            crypto.clone(),
+            Duration::from_secs(60),
+            None,
+            0,
+        ));
+        let sem = wait_for_server_sem().await;
+        let mut destinations = Vec::new();
+        for _ in 0..UDP_ASSOC_MAX_DESTINATIONS {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let inner = encode_udp_req(ASSOCIATION_TAG, "127.0.0.1", port, b"probe").unwrap();
+            client
+                .send(Message::Binary(seal_c2s(&crypto, &inner).into()))
+                .await
+                .unwrap();
+            let peer = recv_at_destination(&socket, b"probe").await;
+            destinations.push((socket, peer));
+        }
+        let extra = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (first, original) = &destinations[0];
+        for socket in [&extra, first] {
+            let port = socket.local_addr().unwrap().port();
+            let inner = encode_udp_req(ASSOCIATION_TAG, "127.0.0.1", port, b"again").unwrap();
+            client
+                .send(Message::Binary(seal_c2s(&crypto, &inner).into()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(recv_at_destination(first, b"again").await, *original);
+        assert_eq!(
+            sem.available_permits(),
+            UDP_MUX_SERVER_MAX_INFLIGHT - UDP_ASSOC_MAX_DESTINATIONS
+        );
+        client.close(None).await.unwrap();
+        bridge.await.unwrap().unwrap();
+        assert_eq!(sem.available_permits(), UDP_MUX_SERVER_MAX_INFLIGHT);
+    }
+
+    #[tokio::test]
+    async fn server_timeout_is_silent_for_associations_and_legacy_requests() {
+        let _guard = test_hooks::server_stress_lock().await;
+        let (mut client, server) = ws_duplex_pair().await;
+        let crypto = test_session_crypto();
+        let bridge = tokio::spawn(run_server_bridge(
+            server,
+            crypto.clone(),
+            Duration::from_millis(50),
+            None,
+            0,
+        ));
+        let sem = wait_for_server_sem().await;
+        let discard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for xid in [11, ASSOCIATION_TAG] {
+            let port = discard.local_addr().unwrap().port();
+            let inner = encode_udp_req(xid, "127.0.0.1", port, b"probe").unwrap();
+            client
+                .send(Message::Binary(seal_c2s(&crypto, &inner).into()))
+                .await
+                .unwrap();
+            recv_at_destination(&discard, b"probe").await;
+        }
+        wait_for_sem_available(&sem, UDP_MUX_SERVER_MAX_INFLIGHT).await;
+        client.send(Message::Ping(Bytes::new())).await.unwrap();
+        let next = timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap();
+        assert!(matches!(next, Some(Ok(Message::Pong(_)))));
+        client.close(None).await.unwrap();
+        bridge.await.unwrap().unwrap();
+    }
+
+    async fn recv_at_destination(socket: &UdpSocket, expected: &[u8]) -> SocketAddr {
+        let mut buf = [0; 128];
+        let (n, src) = timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .expect("datagram blocked")
+            .unwrap();
+        assert_eq!(&buf[..n], expected);
+        src
+    }
+
+    async fn recv_association_reply(
+        rx: &mut mpsc::Receiver<Vec<u8>>,
+        src: SocketAddr,
+        expected: &[u8],
+    ) {
+        let body = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (host, port, payload) = crate::protocol::parse_socks5_udp_datagram(&body).unwrap();
+        assert_eq!(host, src.ip().to_string());
+        assert_eq!(port, src.port());
+        assert_eq!(payload, expected);
+    }
+
+    #[tokio::test]
+    async fn old_timeout_sentinel_is_filtered_but_empty_payload_is_forwarded() {
+        let _guard = test_hooks::server_stress_lock().await;
+        let (client, mut old_server) = ws_duplex_pair().await;
+        let crypto = test_session_crypto();
+        let peer_crypto = crypto.clone();
+        let (tx, mut commands) = mpsc::channel(8);
+        let handle = UdpMuxHandle { tx };
+        let driver = tokio::spawn(async move {
+            run_udp_mux_one_session(client, crypto, &test_udp_mux_cfg(0), &mut commands).await
+        });
+        let (assoc, mut replies) = handle.associate(Duration::from_secs(10));
+        assoc.send("127.0.0.1".into(), 1234, vec![]).unwrap();
+        let xid = recv_udp_req_on_peer(&mut old_server, &peer_crypto).await;
+        assert!(is_association(xid));
+        inject_udp_rep_on_peer(&mut old_server, &peer_crypto, xid, "0.0.0.0", 0, &[]).await;
+        inject_udp_rep_on_peer(&mut old_server, &peer_crypto, xid, "127.0.0.1", 1234, &[]).await;
+        recv_association_reply(&mut replies, "127.0.0.1:1234".parse().unwrap(), &[]).await;
+
+        let (reply, result) = tokio::sync::oneshot::channel();
+        handle
+            .forward(
+                UdpMuxHandle::request_id(),
+                "127.0.0.1".into(),
+                53,
+                vec![],
+                reply,
             )
-            .await
-        });
-
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(UDP_MUX_CMD_QUEUE_CAP);
-        let cfg = test_udp_mux_cfg(0);
-        let client = tokio::spawn(async move {
-            run_udp_mux_one_session(client_ws, crypto.clone(), &cfg, &mut cmd_rx).await
-        });
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        cmd_tx
-            .try_send(ClientUdpCmd::Forward {
-                xid: 11,
-                dst_host: "127.0.0.1".into(),
-                dst_port: 9,
-                payload: b"probe".to_vec(),
-                reply: tx,
-            })
             .unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(2), rx)
+        let xid = recv_udp_req_on_peer(&mut old_server, &peer_crypto).await;
+        assert!(!is_association(xid));
+        inject_udp_rep_on_peer(&mut old_server, &peer_crypto, xid, "0.0.0.0", 0, &[]).await;
+        assert!(timeout(Duration::from_secs(2), result)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        drop(assoc);
+        drop(handle);
+        assert!(driver.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn associations_keep_source_port_and_route_multiple_replies_independently() {
+        let _guard = test_hooks::server_stress_lock().await;
+        let (client, server) = ws_duplex_pair().await;
+        let crypto = test_session_crypto();
+        let idle = Duration::from_secs(30);
+        let pool = UdpSocketPool::new(1);
+        let bridge = tokio::spawn(run_server_bridge(
+            server,
+            crypto.clone(),
+            idle,
+            Some(pool.clone()),
+            0,
+        ));
+        let sem = wait_for_server_sem().await;
+        let (tx, mut commands) = mpsc::channel(8);
+        let handle = UdpMuxHandle { tx };
+        let driver = tokio::spawn(async move {
+            run_udp_mux_one_session(client, crypto, &test_udp_mux_cfg(0), &mut commands).await
+        });
+        let dest = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = dest.local_addr().unwrap();
+        let (a, mut replies_a) = handle.associate(idle);
+        let (b, mut replies_b) = handle.associate(idle);
+        a.send(addr.ip().to_string(), addr.port(), b"a".to_vec())
+            .unwrap();
+        let peer_a = recv_at_destination(&dest, b"a").await;
+        b.send(addr.ip().to_string(), addr.port(), b"b".to_vec())
+            .unwrap();
+        let peer_b = recv_at_destination(&dest, b"b").await;
+        assert_ne!(peer_a, peer_b);
+        assert_eq!(pool.inner.sem.available_permits(), 1);
+        let wrong = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        wrong.send_to(b"spoof", peer_a).await.unwrap();
+        for payload in [b"first".as_slice(), b"second"] {
+            dest.send_to(payload, peer_a).await.unwrap();
+            recv_association_reply(&mut replies_a, addr, payload).await;
+        }
+        a.send(addr.ip().to_string(), addr.port(), b"again".to_vec())
+            .unwrap();
+        assert_eq!(recv_at_destination(&dest, b"again").await, peer_a);
+        drop(replies_a);
+        drop(a);
+        wait_for_sem_available(&sem, UDP_MUX_SERVER_MAX_INFLIGHT - 1).await;
+        dest.send_to(b"late", peer_a).await.unwrap();
+        dest.send_to(b"alive", peer_b).await.unwrap();
+        recv_association_reply(&mut replies_b, addr, b"alive").await;
+        drop(replies_b);
+        drop(b);
+        wait_for_sem_available(&sem, UDP_MUX_SERVER_MAX_INFLIGHT).await;
+        drop(handle);
+        assert!(driver.await.unwrap().unwrap());
+        let _ = bridge.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_legacy_request_cannot_starve_global_pool() {
+        let _guard = test_hooks::server_stress_lock().await;
+        let (mut client, server) = ws_duplex_pair().await;
+        let crypto = test_session_crypto();
+        let pool = UdpSocketPool::new(1);
+        let bridge = tokio::spawn(run_server_bridge(
+            server,
+            crypto.clone(),
+            Duration::from_secs(30),
+            Some(pool.clone()),
+            0,
+        ));
+        let discard = flood_server_udp_reqs(&mut client, &crypto, 1).await;
+        recv_at_destination(&discard, b"q").await;
+        assert_eq!(pool.inner.sem.available_permits(), 0);
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let req = encode_udp_req(2, "127.0.0.1", port, b"echo").unwrap();
+        client
+            .send(Message::Binary(seal_c2s(&crypto, &req).into()))
+            .await
+            .unwrap();
+        let peer = recv_at_destination(&echo, b"echo").await;
+        echo.send_to(b"reply", peer).await.unwrap();
+        let msg = timeout(Duration::from_secs(2), client.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(!reply.is_empty());
-        drop(cmd_tx);
-        let _ = tokio::time::timeout(Duration::from_secs(2), client).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        let Message::Binary(blob) = msg else {
+            panic!("expected UDP_REP")
+        };
+        let (xid, _, src_port, payload) =
+            decode_udp_rep(&unpack_tunnel_in(&crypto, &blob).unwrap()).unwrap();
+        assert_eq!((xid, src_port, payload), (2, port, b"reply".to_vec()));
+        client.close(None).await.unwrap();
+        bridge.await.unwrap().unwrap();
+        assert_eq!(pool.inner.sem.available_permits(), 1);
     }
 
     async fn flood_server_udp_reqs(
@@ -2122,15 +2501,17 @@ mod tests {
             let crypto = test_session_crypto();
             let crypto_srv = crypto.clone();
             let server = tokio::spawn(async move {
-                run_server_bridge(server_ws, crypto_srv, Duration::from_millis(5), pool, 0).await
+                run_server_bridge(server_ws, crypto_srv, Duration::from_secs(30), pool, 0).await
             });
             let sem = wait_for_server_sem().await;
 
-            let _discard =
+            let discard =
                 flood_server_udp_reqs(&mut client_ws, crypto.as_ref(), UDP_MUX_SERVER_MAX_INFLIGHT)
                     .await;
             wait_for_server_workers_inflight().await;
             wait_for_sem_available(&sem, 0).await;
+            let peer = recv_at_destination(&discard, b"q").await;
+            discard.send_to(b"reply", peer).await.unwrap();
             wait_for_blocked_send().await;
 
             server.abort();

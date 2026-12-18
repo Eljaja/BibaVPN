@@ -32,7 +32,7 @@ use crate::frame::{AdaptivePadState, PadMode, DEFAULT_MAX_WS_BINARY};
 use crate::http_connect;
 use crate::protocol::{
     decode_v3_open_err, encode_v3_auth, encode_v3_mux_open, encode_v3_open_with_flags,
-    is_v3_open_ok, OPEN_FLAG_STATUS,
+    is_v3_open_ok, OPEN_FLAG_HALF_CLOSE, OPEN_FLAG_STATUS, V3_OPEN_OK_HALF_CLOSE,
 };
 use crate::retry::{sleep_outbound_backoff, OUTBOUND_CONNECT_ATTEMPTS};
 use crate::stealth::{
@@ -45,7 +45,7 @@ use crate::tcp_mux::{
 };
 use crate::tls_util::{client_tls_config, ClientTlsParams, TlsClientProfile, TlsStack};
 use crate::udp_mux::{spawn_udp_mux_driver, UdpMuxConfig, UdpMuxHandle};
-use crate::ws_bridge::{self, TunnelEnd, WsBridgePrefetch};
+use crate::ws_bridge::{self, TunnelEnd, WsBridgePrefetch, WsBridgeStart};
 use crate::ServerWsOutTiming;
 use crate::{
     read_padded_frame_into, socks5, socks5::SocksCommand, write_padded_frame_with_mode_state,
@@ -64,8 +64,8 @@ async fn wait_for_mux_connect(
     let serial = session.mux_connect_serial.clone().lock_owned();
     tokio::pin!(serial);
     loop {
-        // Register before observing the slot: publication between check and wait
-        // must wake this caller even while secondary handshakes own the lock.
+        // Register before observing the slot so publication between check and
+        // wait wakes this caller immediately.
         let ready = session.mux_ready.notified();
         tokio::pin!(ready);
         ready.as_mut().enable();
@@ -126,6 +126,8 @@ struct SessionGuard {
     stopped: Arc<AtomicBool>,
     mux_connect_serial: Arc<Mutex<()>>,
     mux_ready: Arc<tokio::sync::Notify>,
+    // Retiring mesh generations can drain existing streams but must stop dialing.
+    mux_retired: watch::Sender<bool>,
 }
 
 fn abort_session_tasks_sync(session: &SessionGuard) {
@@ -164,6 +166,7 @@ impl SessionGuard {
             stopped: Arc::new(AtomicBool::new(false)),
             mux_connect_serial: Arc::new(Mutex::new(())),
             mux_ready: Arc::new(tokio::sync::Notify::new()),
+            mux_retired: watch::channel(false).0,
         }
     }
 
@@ -641,6 +644,7 @@ async fn one_try_wss_session(cfg: &ClientCfg) -> anyhow::Result<(ClientWs, Share
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpenWait {
     Ok,
+    HalfClose,
     Err(String),
     Payload(Vec<u8>),
 }
@@ -649,6 +653,8 @@ pub(crate) enum OpenWait {
 pub(crate) fn classify_open_wait_inner(inner: &[u8]) -> OpenWait {
     if is_v3_open_ok(inner) {
         OpenWait::Ok
+    } else if inner == V3_OPEN_OK_HALF_CLOSE {
+        OpenWait::HalfClose
     } else if let Ok(err) = decode_v3_open_err(inner) {
         OpenWait::Err(err)
     } else {
@@ -659,7 +665,7 @@ pub(crate) fn classify_open_wait_inner(inner: &[u8]) -> OpenWait {
 async fn wait_open_status_or_payload<S>(
     ws: &mut WebSocketStream<S>,
     crypto: &SharedCrypto,
-) -> anyhow::Result<Vec<WsBridgePrefetch>>
+) -> anyhow::Result<WsBridgeStart>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -675,10 +681,13 @@ where
                     continue;
                 }
                 match classify_open_wait_inner(&inner) {
-                    OpenWait::Ok => return Ok(Vec::new()),
+                    OpenWait::Ok => return Ok(WsBridgeStart::Legacy(Vec::new())),
+                    OpenWait::HalfClose => return Ok(WsBridgeStart::HalfClose),
                     OpenWait::Err(err) => anyhow::bail!("remote OPEN failed: {err}"),
                     OpenWait::Payload(payload) => {
-                        return Ok(vec![WsBridgePrefetch::OpenedPayload(payload)]);
+                        return Ok(WsBridgeStart::Legacy(vec![WsBridgePrefetch::OpenedPayload(
+                            payload,
+                        )]));
                     }
                 }
             }
@@ -698,12 +707,16 @@ async fn open_legacy_biba_channel(
     cfg: &Arc<ClientCfg>,
     host: &str,
     port: u16,
-) -> anyhow::Result<(ClientWs, SharedCrypto, Vec<WsBridgePrefetch>)> {
+) -> anyhow::Result<(ClientWs, SharedCrypto, WsBridgeStart)> {
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..OUTBOUND_CONNECT_ATTEMPTS {
         match one_try_wss_session(cfg).await {
             Ok((mut ws, crypto)) => {
-                let open = encode_v3_open_with_flags(host, port, OPEN_FLAG_STATUS)?;
+                let open = encode_v3_open_with_flags(
+                    host,
+                    port,
+                    OPEN_FLAG_STATUS | OPEN_FLAG_HALF_CLOSE,
+                )?;
                 let mut wire = Vec::new();
                 let mut pad_st = AdaptivePadState::default();
                 write_padded_frame_with_mode_state(
@@ -754,7 +767,8 @@ async fn connect_tcp_mux_handle_attempts(
     session: &SessionGuard,
 ) -> anyhow::Result<()> {
     let mut shutdown = session.shutdown_rx();
-    let Some(serial) = wait_for_mux_connect(session, tcp_mux_slot, &mut shutdown).await? else {
+    let mut retired = session.mux_retired.subscribe();
+    let Some(_serial) = wait_for_mux_connect(session, tcp_mux_slot, &mut shutdown).await? else {
         return Ok(());
     };
     if tcp_mux_slot_has_sessions(tcp_mux_slot).await {
@@ -764,12 +778,18 @@ async fn connect_tcp_mux_handle_attempts(
     let mut last_err = None;
     for attempt in 0..max_attempts {
         let mut pending = mux_handshakes(cfg, n);
-        match next_mux_ready(&mut pending, &mut shutdown).await {
+        let first = tokio::select! {
+            biased;
+            _ = retired.wait_for(|stop| *stop) => anyhow::bail!("tcp mux: generation retired"),
+            first = next_mux_ready(&mut pending, &mut shutdown) => first,
+        };
+        match first {
             Ok(ready) => {
                 let mut slot = tcp_mux_slot.lock().await;
+                anyhow::ensure!(!*retired.borrow() && !*shutdown.borrow(), "tcp mux: session stopped");
                 let pool = TcpMuxSessionPool::new_empty();
                 publish_mux_connection(ready, cfg, tcp_mux_slot, session, &pool).await;
-                fill_mux_pool(cfg, tcp_mux_slot, session, &pool, serial, pending);
+                fill_mux_pool(cfg, tcp_mux_slot, session, &pool, pending);
                 *slot = Some(pool);
                 drop(slot);
                 session.mux_ready.notify_waiters();
@@ -779,6 +799,7 @@ async fn connect_tcp_mux_handle_attempts(
         }
         if attempt + 1 < max_attempts {
             tokio::select! {
+                _ = retired.wait_for(|stop| *stop) => anyhow::bail!("tcp mux: generation retired"),
                 _ = shutdown.wait_for(|stop| *stop) => anyhow::bail!("tcp mux: session stopped"),
                 _ = sleep_outbound_backoff(attempt) => {},
             }
@@ -799,31 +820,68 @@ fn mux_handshakes(
     }).collect()
 }
 
-// The slot stays locked until this task subscribes to the exact pool it will fill.
+// One worker per published pool. Subscribe while the slot is locked so even
+// immediate losses are observed. Only foreground opens serialize an empty slot.
 fn fill_mux_pool(
     cfg: &Arc<ClientCfg>,
     slot: &TcpMuxSlot,
     session: &SessionGuard,
     pool: &TcpMuxSessionPool,
-    serial: tokio::sync::OwnedMutexGuard<()>,
     mut pending: FuturesUnordered<impl Future<Output = anyhow::Result<PreparedMux>> + Send + 'static>,
 ) {
-    if pending.is_empty() {
+    let target = usize::from(cfg.ws_parallel.clamp(1, 4));
+    if target == 1 {
         return;
     }
     let expected = pool.sessions.clone();
-    let mut ended = pool.ended.subscribe();
+    let mut size = pool.size.subscribe();
+    let mut retired = session.mux_retired.subscribe();
     let mut shutdown = session.shutdown_rx();
     let cfg = cfg.clone();
     let slot = slot.clone();
     let owner = session.clone();
     session.push_task(tokio::spawn(async move {
-        let _serial = serial;
-        while let Some((ready, current)) = next_pool_mux_ready(
-            &mut pending, &mut shutdown, &mut ended, &slot, &expected,
-        ).await {
-            let pool = current.as_ref().expect("validated current pool");
-            publish_mux_connection(ready, &cfg, &slot, &owner, pool).await;
+        let mut retries = FuturesUnordered::new();
+        let mut attempt = 0u32;
+        loop {
+            let live = *size.borrow_and_update();
+            if live == 0 || *shutdown.borrow() || *retired.borrow() {
+                return;
+            }
+            // Count delayed attempts as outstanding. A stalled sibling must
+            // never delay replacing a failed handshake or a lost session.
+            let accounted = live + pending.len() + retries.len();
+            if accounted < target {
+                for _ in accounted..target {
+                    let cfg = &cfg;
+                    retries.push(async move {
+                        sleep_outbound_backoff(attempt).await;
+                        prepare_mux_connection(cfg).await
+                    });
+                }
+                attempt = attempt.saturating_add(1);
+            }
+            let next = async {
+                tokio::select! {
+                    Some(result) = pending.next(), if !pending.is_empty() => result,
+                    Some(result) = retries.next(), if !retries.is_empty() => result,
+                    else => std::future::pending().await,
+                }
+            };
+            let Some((result, current)) = next_pool_mux_event(
+                next, &mut shutdown, &mut retired, &mut size, &slot, &expected,
+            ).await else { return };
+            match result {
+                Some(Ok(ready)) => {
+                    let pool = current.as_ref().expect("validated current pool");
+                    publish_mux_connection(ready, &cfg, &slot, &owner, pool).await;
+                    attempt = 0;
+                }
+                Some(Err(error)) => {
+                    debug!(target: "bibavpn_client", "TCP mux connection attempt failed: {error:#}");
+                }
+                None => continue, // Pool shrank while waiting for handshakes.
+            }
         }
     }));
 }
@@ -859,24 +917,24 @@ where
 }
 
 /// Keep the generation check and publication under the same slot lock.
-async fn next_pool_mux_ready<'a, F, T>(
-    pending: &mut FuturesUnordered<F>,
+async fn next_pool_mux_event<'a, T>(
+    next: impl Future<Output = T>,
     shutdown: &mut watch::Receiver<bool>,
-    ended: &mut watch::Receiver<bool>,
+    retired: &mut watch::Receiver<bool>,
+    size: &mut watch::Receiver<usize>,
     slot: &'a TcpMuxSlot,
     expected: &Arc<Mutex<Vec<(u64, tcp_mux::TcpMuxClientHandle)>>>,
-) -> Option<(T, tokio::sync::MutexGuard<'a, Option<TcpMuxSessionPool>>)>
-where
-    F: Future<Output = anyhow::Result<T>>,
-{
+) -> Option<(Option<T>, tokio::sync::MutexGuard<'a, Option<TcpMuxSessionPool>>)> {
     let ready = tokio::select! {
         biased;
-        _ = ended.wait_for(|stop| *stop) => return None,
-        ready = next_mux_ready(pending, shutdown) => ready.ok()?,
+        _ = shutdown.wait_for(|stop| *stop) => return None,
+        _ = retired.wait_for(|stop| *stop) => return None,
+        changed = size.changed() => { changed.ok()?; None },
+        ready = next => Some(ready),
     };
     let current = slot.lock().await;
     let pool = current.as_ref()?;
-    if !Arc::ptr_eq(&pool.sessions, expected) || *shutdown.borrow() || *ended.borrow() {
+    if !Arc::ptr_eq(&pool.sessions, expected) || *shutdown.borrow() || *retired.borrow() || *size.borrow() == 0 {
         return None;
     }
     Some((ready, current))
@@ -946,6 +1004,7 @@ async fn publish_mux_connection(
         tcp_mux::spawn_tcp_mux_client(ws, crypto, mcfg, slot.clone(), session.shutdown_rx(), tasks)
     });
     sessions.push((sid, handle));
+    pool.size.send_replace(sessions.len());
     info!(target: "bibavpn_client", session_id = sid, server = %cfg.server_host,
         parallel = cfg.ws_parallel, reality = cfg.reality_target.is_some(), "TCP mux WSS ready");
 }
@@ -1556,6 +1615,8 @@ async fn run_socks_udp_assoc(
         cfg.udp_mux_reply_timeout_secs
     };
     let reply_timeout = Duration::from_secs(reply_timeout_secs);
+    let (association, replies) = handle.associate(reply_timeout);
+    let mut replies = Some(replies);
     // Latched on the first datagram accepted from the association owner.
     let mut client_port: Option<u16> = None;
 
@@ -1587,28 +1648,40 @@ async fn run_socks_udp_assoc(
                     }
                     continue;
                 }
-                if client_port.is_none() {
+                let Ok((dst_host, dst_port, payload)) =
+                    crate::protocol::parse_socks5_udp_datagram(&mbuf[..n])
+                else {
+                    continue;
+                };
+                if let Some(mut rx) = replies.take() {
                     client_port = Some(peer.port());
+                    let udp = udp.clone();
+                    worker_tasks.spawn(async move {
+                        while let Some(body) = rx.recv().await {
+                            if let Err(e) = udp.send_to(&body, peer).await {
+                                error!("socks udp reply: {e:#}");
+                            }
+                        }
+                    });
                 }
-                let data = mbuf[..n].to_vec();
+                // DNS retains one xid per query for transaction and qname matching.
+                if dst_port != 53 {
+                    if let Err(e) = association.send(dst_host, dst_port, payload) {
+                        error!("socks udp: {e:#}");
+                    }
+                    continue;
+                }
+                let Ok(permit) = workers.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let udp = udp.clone();
                 let handle = handle.clone();
-                let permit = tokio::select! {
-                    biased;
-                    _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => break,
-                    permit = workers.clone().acquire_owned() => match permit {
-                        Ok(permit) => permit,
-                        Err(_) => break,
-                    },
-                };
                 worker_tasks.spawn(async move {
                     let _permit = permit;
                     let res: anyhow::Result<()> = async {
-                        let (dst_host, dst_port, payload) =
-                            crate::protocol::parse_socks5_udp_datagram(&data).context("socks udp parse")?;
                         let mut collision_retries = 0u8;
                         loop {
-                            let xid: u64 = rand::random();
+                            let xid = UdpMuxHandle::request_id();
                             let (tx, rx) = tokio::sync::oneshot::channel();
                             handle.forward(xid, dst_host.clone(), dst_port, payload.clone(), tx)?;
                             let reply = match timeout(reply_timeout, rx).await {
@@ -1753,6 +1826,35 @@ mod open_wait_tests {
         let raw = crypto.open_server_to_client(sealed).unwrap();
         let inner = read_padded_frame_into(raw).unwrap();
         classify_open_wait_inner(&inner)
+    }
+
+    #[tokio::test]
+    async fn only_explicit_half_close_ack_enables_fin() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let crypto = session();
+        for reply in [
+            encode_v3_open_ok(),
+            V3_OPEN_OK_HALF_CLOSE.to_vec(),
+            b"early".to_vec(),
+        ] {
+            let (a, b) = tokio::io::duplex(1024);
+            let mut client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            let sealed = seal_server_payload(&crypto, &reply);
+            server.send(Message::Binary(sealed.into())).await.unwrap();
+            let start = wait_open_status_or_payload(&mut client, &crypto).await.unwrap();
+            match start {
+                WsBridgeStart::HalfClose => assert_eq!(reply, V3_OPEN_OK_HALF_CLOSE),
+                WsBridgeStart::Legacy(items) if items.is_empty() => {
+                    assert_eq!(reply, encode_v3_open_ok());
+                }
+                WsBridgeStart::Legacy(items) => assert!(matches!(
+                    items.as_slice(),
+                    [WsBridgePrefetch::OpenedPayload(bytes)] if bytes == b"early" && bytes == &reply
+                )),
+            }
+        }
     }
 
     #[test]
@@ -2531,7 +2633,7 @@ mod mux_startup_tests {
     }
 
     #[tokio::test]
-    async fn mux_startup_waiter_observes_first_ready_while_fill_holds_serial() {
+    async fn mux_startup_waiter_observes_first_ready_before_connector_unlocks() {
         let slot: TcpMuxSlot = Arc::new(Mutex::new(None));
         let (_stop, shutdown) = watch::channel(false);
         let session = SessionGuard::new(shutdown.clone());
@@ -2581,7 +2683,6 @@ mod mux_startup_tests {
         for task in tasks {
             task.abort();
         }
-        // The secondary connection group still owns the lock throughout this assertion.
         assert!(result.unwrap().unwrap());
         drop(serial);
     }
@@ -2590,15 +2691,15 @@ mod mux_startup_tests {
     async fn mux_fill_rejects_stale_generation_and_drops_ready_resource() {
         let original = TcpMuxSessionPool::new_empty();
         let expected = original.sessions.clone();
-        let mut ended = original.ended.subscribe();
+        let (_size_tx, mut size) = watch::channel(1);
+        let (_retire, mut retired) = watch::channel(false);
         let slot = Arc::new(Mutex::new(Some(TcpMuxSessionPool::new_empty())));
         let (_stop, mut shutdown) = watch::channel(false);
         let drops = Arc::new(AtomicUsize::new(0));
         let resource = Dropped(drops.clone());
-        let mut pending = FuturesUnordered::new();
-        pending.push(async move { Ok(resource) });
+        let next = async move { resource };
         assert!(
-            next_pool_mux_ready(&mut pending, &mut shutdown, &mut ended, &slot, &expected)
+            next_pool_mux_event(next, &mut shutdown, &mut retired, &mut size, &slot, &expected)
                 .await
                 .is_none()
         );
@@ -2610,28 +2711,26 @@ mod mux_startup_tests {
     }
 
     #[tokio::test]
-    async fn mux_fill_last_session_end_cancels_stalled_attempt_and_releases_serial() {
+    async fn mux_fill_last_session_end_cancels_stalled_attempt() {
         let pool = TcpMuxSessionPool::new_empty();
         let expected = pool.sessions.clone();
-        let mut ended = pool.ended.subscribe();
+        let mut size = pool.size.subscribe();
+        let (_retire, mut retired) = watch::channel(false);
         let slot = Arc::new(Mutex::new(Some(pool)));
         let (_stop, mut shutdown) = watch::channel(false);
         let drops = Arc::new(AtomicUsize::new(0));
         let resource = Dropped(drops.clone());
         let task_slot = slot.clone();
-        let serial = Arc::new(Mutex::new(()));
-        let guard = serial.clone().lock_owned().await;
         let task = tokio::spawn(async move {
-            let _guard = guard;
-            let mut pending = FuturesUnordered::new();
-            pending.push(async move {
+            let next = async move {
                 let _resource = resource;
                 std::future::pending::<anyhow::Result<usize>>().await
-            });
-            assert!(next_pool_mux_ready(
-                &mut pending,
+            };
+            assert!(next_pool_mux_event(
+                next,
                 &mut shutdown,
-                &mut ended,
+                &mut retired,
+                &mut size,
                 &task_slot,
                 &expected
             )
@@ -2646,7 +2745,6 @@ mod mux_startup_tests {
             .unwrap()
             .unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(serial.try_lock().is_ok());
         assert!(slot.lock().await.is_none());
     }
 

@@ -241,11 +241,12 @@ async fn promote(
 ) -> anyhow::Result<MeshPeerSwapResult> {
     // The trial owns exactly one tested session. Keep it alive while publishing
     // the route and only start secondary handshakes for the winning generation.
-    let serial = winner.session.mux_connect_serial.clone().lock_owned().await;
+    let _serial = winner.session.mux_connect_serial.lock().await;
     let slot = winner.tcp.lock().await;
     let pool = slot.as_ref().context("measured peer mux stopped before promotion")?;
     anyhow::ensure!(pool.pick().await.is_some(), "measured peer mux stopped before promotion");
     // Take all async locks before the final synchronous generation/cancel check.
+    let old_slot = baseline.tcp.lock().await;
     let mut retiring = active.retiring.lock().await;
     let mut current = active.current.write().unwrap_or_else(|e| e.into_inner());
     active.ensure_running()?;
@@ -258,14 +259,18 @@ async fn promote(
         node.promote_trial();
     }
     *active.decoy_route.write().unwrap_or_else(|e| e.into_inner()) = winner.cfg.route.clone();
+    // Exclude publication on the old slot until the switch is visible. Its
+    // established streams keep the full drain period without any more dials.
+    baseline.session.mux_retired.send_replace(true);
     *current = winner.clone();
     *retiring = Some(baseline.clone());
     let result = MeshPeerSwapResult { peer_uri: winner.peer.clone(), download_mbps: mbps };
     drop(current);
     drop(retiring);
+    drop(old_slot);
     if winner.cfg.use_tcp_mux && winner.cfg.ws_parallel > 1 {
         let pending = mux_handshakes(&winner.cfg, usize::from(winner.cfg.ws_parallel.min(4) - 1));
-        fill_mux_pool(&winner.cfg, &winner.tcp, &winner.session, pool, serial, pending);
+        fill_mux_pool(&winner.cfg, &winner.tcp, &winner.session, pool, pending);
     }
     drop(slot);
     let old = baseline.clone();
@@ -541,6 +546,61 @@ mod tests {
         }).await.expect("local mesh promotion regression timed out");
     }
 
+    async fn accept_mux_peer<S: AsyncRead + AsyncWrite + Unpin>(
+        tls: &tokio_rustls::TlsAcceptor,
+        stream: S,
+    ) -> WebSocketStream<tokio_rustls::server::TlsStream<S>> {
+        let stream = tls.accept(stream).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let hello = ws.next().await.unwrap().unwrap().into_data();
+        let random = crypto_layer::parse_hello_v3(&hello).unwrap();
+        let (ack, _) = crypto_layer::build_ack("test-psk", "default", &random).unwrap();
+        ws.send(Message::Binary(ack.into())).await.unwrap();
+        ws
+    }
+
+    #[tokio::test]
+    async fn failed_startup_handshake_is_replaced_while_another_is_stalled() {
+        timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(crate::tls_util::server_self_signed("localhost").unwrap());
+            let mut cfg = super::super::http_split_bypass_tests::dummy_http_cfg();
+            let client = Arc::make_mut(&mut cfg);
+            client.server_port = listener.local_addr().unwrap().port();
+            client.psk = Some("test-psk".into());
+            client.ws_parallel = 3;
+            let generation = Generation::new(cfg, String::new());
+            let accept = async {
+                drop(listener.accept().await.unwrap());
+                let stalled = listener.accept().await.unwrap().0;
+                let first = accept_mux_peer(&tls, listener.accept().await.unwrap().0).await;
+                (stalled, first)
+            };
+            let (connected, (stalled, _first)) = tokio::join!(
+                connect_tcp_mux_handle_attempts(&generation.cfg, &generation.tcp, 1, &generation.session),
+                accept,
+            );
+            connected.unwrap();
+            assert!(generation.session.mux_connect_serial.try_lock().is_ok());
+            let mut size = generation.tcp.lock().await.as_ref().unwrap().size.subscribe();
+            assert_eq!(*size.borrow(), 1);
+            let second = accept_mux_peer(&tls, listener.accept().await.unwrap().0).await;
+            drop(size.wait_for(|count| *count == 2).await.unwrap());
+            drop(stalled);
+            let _third = accept_mux_peer(&tls, listener.accept().await.unwrap().0).await;
+            drop(size.wait_for(|count| *count == 3).await.unwrap());
+
+            // Retirement cancels an already-started replacement without ending
+            // either live session during the drain period.
+            drop(second);
+            let _replacement = listener.accept().await.unwrap();
+            generation.session.mux_retired.send_replace(true);
+            generation.session.mux_retired.closed().await;
+            assert_eq!(*size.borrow(), 2);
+            generation.stop();
+        }).await.expect("pool stalled during startup, refill, or retirement");
+    }
+
     #[tokio::test]
     async fn promotion_fills_parallel_sessions_without_replacing_the_trial() {
         let _registry = REGISTRY_TEST.lock().await;
@@ -565,23 +625,30 @@ mod tests {
             let decoy = Arc::new(RwLock::new(baseline.cfg.route.clone()));
             let registration = ActiveClient::new(baseline.clone(), decoy, shutdown, root.clone(), true);
             promote(&registration.0, &baseline, winner.clone(), 42.0).await.unwrap();
+            assert!(*baseline.session.mux_retired.borrow());
+            let mut size = winner.tcp.lock().await.as_ref().unwrap().size.subscribe();
 
             // Secondary connections go through the winner's mesh, TLS and v3 handshake.
             let tls = tokio_rustls::TlsAcceptor::from(crate::tls_util::server_self_signed("localhost").unwrap());
             let mut peers = Vec::new();
-            for _ in 0..2 {
-                let stream = tls.accept(listener.accept().await.unwrap()).await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let hello = ws.next().await.unwrap().unwrap().into_data();
-                let random = crypto_layer::parse_hello_v3(&hello).unwrap();
-                let (ack, _) = crypto_layer::build_ack("test-psk", "default", &random).unwrap();
-                ws.send(Message::Binary(ack.into())).await.unwrap();
-                peers.push(ws);
+            let mut surviving = Vec::new();
+            for index in 0..3 {
+                if index == 2 {
+                    // Lose a secondary after the initial fill has completed. No
+                    // foreground OPEN should be needed to restore the pool.
+                    drop(size.wait_for(|count| *count == 3).await.unwrap());
+                    drop(peers.pop().unwrap());
+                    drop(size.wait_for(|count| *count == 2).await.unwrap());
+                    surviving = sessions.lock().await.iter().map(|(id, _)| *id).collect();
+                    assert!(surviving.contains(&tested_id));
+                }
+                peers.push(accept_mux_peer(&tls, listener.accept().await.unwrap()).await);
             }
-            let _filled = winner.session.mux_connect_serial.lock().await;
+            drop(size.wait_for(|count| *count == 3).await.unwrap());
             let ids: Vec<_> = sessions.lock().await.iter().map(|(id, _)| *id).collect();
             assert_eq!(ids.len(), 3);
-            assert!(ids.contains(&tested_id));
+            assert_eq!(surviving.len(), 2);
+            assert!(surviving.iter().all(|id| ids.contains(id)));
             drop(registration);
             root.abort_all().await;
             baseline.close().await;
