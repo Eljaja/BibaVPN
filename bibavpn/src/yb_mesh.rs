@@ -25,10 +25,11 @@ pub struct MeshPeerSwapResult {
 /// Scan isolated peers and promote the best measured live route.
 /// Trials are sequential, isolated to one entry peer, and use authenticated VPN
 /// streams to download bounded HTTPS payloads from speed.cloudflare.com. The
-/// measurement includes VPN exit egress and test-origin conditions. No useful
-/// faster result leaves the current route intact and returns an error. Success
-/// retains the tested node identity and mux; new local connections use it while
-/// old flows have up to 15 seconds to drain. This does not migrate TCP flows.
+/// measurement includes VPN exit egress and test-origin conditions. The current
+/// route stays active if its measurement fails twice or the gain is below 15%.
+/// Success retains the tested node and mux, then fills parallel sessions in the
+/// background. Existing flows have 15 seconds to drain before another scan.
+/// This does not migrate TCP flows.
 /// The caller must execute on the running client's Tokio runtime and persist
 /// `peer_uri` only after this future succeeds. Stopping VPN cancels the scan.
 pub async fn swap_active_mesh_peer(endpoint: &str) -> anyhow::Result<MeshPeerSwapResult> {
@@ -87,7 +88,6 @@ pub fn parse_endpoint(value: &str) -> anyhow::Result<SocketAddrV6> {
 pub struct MeshNode {
     core: Arc<Core>,
     pub netstack: Arc<YggNetstack>,
-    peer_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     closed: AtomicBool,
     trial_permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
 }
@@ -131,31 +131,23 @@ impl MeshNode {
 
     async fn start_inner(peers: Vec<String>, listen: Vec<String>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> anyhow::Result<Self> {
         let mut cfg = config::generate();
-        cfg.peers.clear();
+        cfg.peers = peers;
         cfg.multicast_interfaces.clear();
         let signing_key = cfg.signing_key().map_err(anyhow::Error::msg)?;
         let address = config::addr_for_key(&signing_key.verifying_key().to_bytes());
         let core = Core::new(signing_key, cfg);
         let mut startup = StartingCore { core: Some(core.clone()), permit };
         core.init_links().await;
-        core.start().await;
         for uri in listen {
             core.listen(&uri).await.map_err(anyhow::Error::msg)?;
         }
+        core.start().await;
         let mtu = core.mtu();
         let rwc = ReadWriteCloser::new(core.clone(), mtu, None);
         core.set_path_notify(rwc.clone());
         let netstack = YggNetstack::new(rwc, address, mtu);
-        let peer_core = core.clone();
-        let peer_task = tokio::spawn(async move {
-            for peer in peers {
-                if let Err(error) = peer_core.add_peer(&peer).await {
-                    tracing::warn!(%peer, %error, "could not register mesh peer");
-                }
-            }
-        });
         startup.core = None;
-        Ok(Self { core, netstack, peer_task: std::sync::Mutex::new(Some(peer_task)), closed: AtomicBool::new(false), trial_permit: std::sync::Mutex::new(startup.permit.take()) })
+        Ok(Self { core, netstack, closed: AtomicBool::new(false), trial_permit: std::sync::Mutex::new(startup.permit.take()) })
     }
 
     pub async fn connected_peers(&self) -> usize {
@@ -164,11 +156,6 @@ impl MeshNode {
 
     pub async fn shutdown(&self) {
         if self.closed.load(Ordering::Acquire) { return; }
-        let peer_task = self.peer_task.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(task) = peer_task {
-            task.abort();
-            let _ = task.await;
-        }
         self.netstack.shutdown().await;
         let _ = self.core.close().await;
         self.closed.store(true, Ordering::Release);
@@ -180,9 +167,6 @@ impl Drop for MeshNode {
     fn drop(&mut self) {
         if self.closed.load(Ordering::Acquire) {
             return;
-        }
-        if let Some(task) = self.peer_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            task.abort();
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let core = self.core.clone();

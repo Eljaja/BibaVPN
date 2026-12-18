@@ -1,15 +1,17 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use ironwood::{Addr, Config as IwConfig, EncryptedPacketConn, PacketConn};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio_util::task::JoinQueue;
 
 use crate::address::{addr_for_key, subnet_for_key, Address, Subnet};
 use crate::config::Config;
 use crate::ipv6rwc::ReadWriteCloser;
-use crate::links::{ActiveLinks, Links, LinkPeerInfo};
+use crate::links::{ActiveLinks, Links, LinkPeerInfo, PendingPeer};
 use crate::multicast::{Multicast, NetworkInterface};
 use crate::proto::ProtoHandler;
 use crate::transport::tls;
@@ -17,6 +19,8 @@ use crate::transport::tls;
 /// Session type byte prefixed to ironwood payloads.
 const TYPE_SESSION_TRAFFIC: u8 = 0x01;
 const TYPE_SESSION_PROTO: u8 = 0x02;
+
+const MAX_BOOTSTRAP_LOOKUPS: usize = 4;
 
 /// Shared slot for path_notify callback target.
 /// Filled in after Core and RWC are both created.
@@ -366,29 +370,51 @@ impl Core {
 
     /// Start listeners and connect to configured peers.
     pub async fn start(self: &Arc<Self>) {
-        let config = self.config.clone();
-
-        for addr in &config.listen {
+        for addr in &self.config.listen {
             if let Err(e) = self.listen(addr).await {
                 tracing::error!("Failed to listen on {}: {}", addr, e);
             }
         }
 
-        // Connect to configured peers in the background. Per-peer DNS resolution (see Links::add_peer) has no timeout of its own,
-        // so doing it here synchronously stacks one resolver latency per domain-name peer and delays this function
-        // returning -- which in turn delays the Type=notify readiness signal sent by run_node(). Spawning keeps the node
-        // from being held up on startup while a peer resolves.
+        // Keep readiness independent of peer DNS, and let close() cancel startup.
+        if self.config.peers.is_empty() {
+            return;
+        }
         let core = self.clone();
         let peers = tokio::spawn(async move {
-            for uri in &config.peers {
-                if let Err(e) = core.add_peer(uri).await {
-                    tracing::error!("Failed to add peer {}: {}", uri, e);
-                }
-            }
+            core.start_peers(PendingPeer::resolve).await;
         });
         let mut tasks = self.background_tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = tasks[3].replace(peers) {
             previous.abort();
+        }
+    }
+
+    async fn start_peers<F>(&self, resolve: impl Fn(PendingPeer) -> F)
+    where
+        F: Future<Output = (PendingPeer, Vec<SocketAddr>)> + Send + 'static,
+    {
+        let mut peers = self.config.peers.iter().filter_map(|uri| {
+            PendingPeer::parse(uri).map_err(|e| tracing::error!("Invalid peer {}: {}", uri, e)).ok()
+        });
+        // FIFO keeps the first configured URI when several resolve to the same
+        // address. Dropping the queue aborts outstanding lookups on shutdown.
+        let mut pending = JoinQueue::new();
+        loop {
+            for peer in peers.by_ref().take(MAX_BOOTSTRAP_LOOKUPS - pending.len()) {
+                pending.spawn(resolve(peer));
+            }
+            let Some(result) = pending.join_next().await else { break };
+            let (peer, resolved) = match result {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::error!("Peer lookup task failed: {}", e);
+                    continue;
+                }
+            };
+            if let Err(e) = self.links.lock().await.register_peer(peer, resolved).await {
+                tracing::error!("Failed to add peer: {}", e);
+            }
         }
     }
 
@@ -400,8 +426,11 @@ impl Core {
 
     /// Add a persistent peer.
     pub async fn add_peer(&self, uri: &str) -> Result<(), String> {
-        let mut links = self.links.lock().await;
-        links.add_peer(uri).await
+        // Reject known URIs immediately. Registration repeats the check under
+        // the lock in case another caller added this peer during resolution.
+        self.links.lock().await.check_new_peer(uri)?;
+        let (peer, resolved) = PendingPeer::parse(uri)?.resolve().await;
+        self.links.lock().await.register_peer(peer, resolved).await
     }
 
     /// Remove a peer by URI.
@@ -671,5 +700,86 @@ mod lifecycle_tests {
             assert!(core_ref.upgrade().is_none(), "closed trial retained its core");
             assert!(rwc_ref.upgrade().is_none(), "closed trial retained its IPv6 wrapper");
         }
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn concurrent_lookups_register_in_order_without_holding_links() {
+        let mut config = Config::default();
+        config.peers = (0..=MAX_BOOTSTRAP_LOOKUPS)
+            .map(|i| format!("tcp://127.0.0.1:0?priority={i}"))
+            .collect();
+        config.peers.insert(1, "tcp://127.0.0.1:0?key=ff".into());
+        let core = Core::new(SigningKey::from_bytes(&[5; 32]), config);
+        core.init_links().await;
+
+        let scheduled = std::cell::Cell::new(0);
+        let (started, mut ready) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let register = core.start_peers(|peer| {
+            let index = scheduled.get();
+            scheduled.set(index + 1);
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                started.send(()).unwrap();
+                if index == 0 {
+                    release.notified().await;
+                }
+                // Aliases finish before the first URI. The last lookup fails,
+                // so its peer must still get a reconnect loop.
+                let addresses = if index == MAX_BOOTSTRAP_LOOKUPS {
+                    Vec::new()
+                } else {
+                    vec!["127.0.0.1:0".parse().unwrap()]
+                };
+                (peer, addresses)
+            }
+        });
+        let observe = async {
+            for _ in 0..MAX_BOOTSTRAP_LOOKUPS {
+                ready.recv().await.unwrap();
+            }
+            assert_eq!(scheduled.get(), MAX_BOOTSTRAP_LOOKUPS);
+            assert!(core.links.try_lock().unwrap().get_configured_peers().await.is_empty());
+            release.notify_one();
+        };
+        timeout(Duration::from_secs(2), async { tokio::join!(register, observe) }).await.unwrap();
+
+        assert_eq!(scheduled.get(), MAX_BOOTSTRAP_LOOKUPS + 1);
+        let peers: Vec<_> = core.get_peers().await.into_iter().map(|p| p.uri).collect();
+        assert_eq!(peers, [core.config.peers[0].clone(), core.config.peers.last().unwrap().clone()]);
+        core.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_bootstrap_aborts_pending_lookups() {
+        let config = Config { peers: vec!["tcp://127.0.0.1:0".into()], ..Config::default() };
+        let core = Core::new(SigningKey::from_bytes(&[6; 32]), config);
+        let (started, mut ready) = mpsc::unbounded_channel();
+        let register = core.start_peers(move |peer| {
+            let started = started.clone();
+            async move {
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+                (peer, Vec::new())
+            }
+        });
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = register => panic!("lookup returned early"),
+                Some(()) = ready.recv() => {}
+            }
+            // Both the resolver and its pending task must release the sender.
+            assert_eq!(ready.recv().await, None);
+        }).await.unwrap();
+        core.close().await.unwrap();
     }
 }
