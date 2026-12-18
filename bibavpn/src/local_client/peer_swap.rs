@@ -10,6 +10,7 @@ const CANDIDATE_BUDGET: Duration = Duration::from_secs(22);
 const SCAN_BUDGET: Duration = Duration::from_secs(110);
 const DOWNLOAD_BUDGET: Duration = Duration::from_secs(6);
 const DRAIN_BUDGET: Duration = Duration::from_secs(15);
+const MIN_GAIN: f64 = 0.15;
 const PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MIN_PAYLOAD_BYTES: usize = 128 * 1024;
 const TEST_HOST: &str = "speed.cloudflare.com";
@@ -62,8 +63,8 @@ pub(super) struct ActiveClient {
     cancel: watch::Sender<bool>,
     stopped: AtomicBool,
     serial: Mutex<()>,
-    // A previous promotion can drain for 15 seconds. A new scan closes it first,
-    // keeping the active + retained winner + trial limit at three cores.
+    // Keep at most three cores (current, best candidate, trial). A new scan
+    // must wait for the previous generation's full drain period.
     retiring: Mutex<Option<Arc<Generation>>>,
     root: SessionGuard,
 }
@@ -160,17 +161,26 @@ pub(super) async fn connect_preferred_or_bootstrap(initial: Arc<Generation>) -> 
     Ok(fallback)
 }
 
-async fn scan(active: &Arc<ActiveClient>, endpoint: SocketAddrV6) -> anyhow::Result<MeshPeerSwapResult> {
-    if let Some(retiring) = active.retiring.lock().await.take() {
-        retiring.close().await;
-    }
-    let baseline = active.snapshot();
-    let baseline_mbps = timeout(Duration::from_secs(8), async {
+async fn measure_current(active: &ActiveClient, baseline: &Generation) -> anyhow::Result<f64> {
+    let attempt = || timeout(Duration::from_secs(8), async {
         if !tcp_mux_slot_has_sessions(&baseline.tcp).await {
             connect_tcp_mux_handle_attempts(&baseline.cfg, &baseline.tcp, 1, &baseline.session).await?;
         }
-        measure(&baseline).await
-    }).await.ok().and_then(Result::ok).unwrap_or(0.0);
+        measure(baseline).await
+    });
+    if let Ok(Ok(speed)) = attempt().await {
+        return Ok(speed);
+    }
+    active.ensure_running()?;
+    attempt().await.context("current mesh route measurement timed out")?
+}
+
+async fn scan(active: &Arc<ActiveClient>, endpoint: SocketAddrV6) -> anyhow::Result<MeshPeerSwapResult> {
+    anyhow::ensure!(active.retiring.lock().await.is_none(),
+        "previous mesh connections are still draining; try again shortly");
+    let baseline = active.snapshot();
+    let baseline_mbps = measure_current(active, &baseline).await
+        .context("could not measure the current mesh route; current route retained")?;
     let mut best: Option<(Arc<Generation>, f64)> = None;
     let mut peers = crate::yb_mesh::bootstrap_peers();
     peers.sort();
@@ -191,12 +201,13 @@ async fn scan(active: &Arc<ActiveClient>, endpoint: SocketAddrV6) -> anyhow::Res
             Err(error) => debug!(target: "bibavpn_mesh", %peer, "peer trial failed: {error:#}"),
         }
     }
-    let (winner, mbps) = best.context("no peer measured faster than the current route; current route retained")?;
+    let (winner, mbps) = best.context("no peer improved download speed by at least 15%; current route retained")?;
     promote(active, &baseline, winner, mbps).await
 }
 
 fn beats_baseline(measured: f64, baseline: f64) -> bool {
-    measured.is_finite() && measured > 0.0 && measured > baseline
+    baseline.is_finite() && baseline > 0.0 && measured.is_finite()
+        && measured >= baseline + baseline * MIN_GAIN
 }
 
 async fn trial(cfg: &Arc<ClientCfg>, endpoint: SocketAddrV6, peer: String) -> anyhow::Result<(Arc<Generation>, f64)> {
@@ -228,10 +239,12 @@ async fn promote(
     winner: Arc<Generation>,
     mbps: f64,
 ) -> anyhow::Result<MeshPeerSwapResult> {
-    {
-        let slot = winner.tcp.lock().await;
-        anyhow::ensure!(slot.as_ref().context("measured peer mux stopped before promotion")?.pick().await.is_some(), "measured peer mux stopped before promotion");
-    }
+    // The trial owns exactly one tested session. Keep it alive while publishing
+    // the route and only start secondary handshakes for the winning generation.
+    let serial = winner.session.mux_connect_serial.clone().lock_owned().await;
+    let slot = winner.tcp.lock().await;
+    let pool = slot.as_ref().context("measured peer mux stopped before promotion")?;
+    anyhow::ensure!(pool.pick().await.is_some(), "measured peer mux stopped before promotion");
     // Take all async locks before the final synchronous generation/cancel check.
     let mut retiring = active.retiring.lock().await;
     let mut current = active.current.write().unwrap_or_else(|e| e.into_inner());
@@ -250,6 +263,11 @@ async fn promote(
     let result = MeshPeerSwapResult { peer_uri: winner.peer.clone(), download_mbps: mbps };
     drop(current);
     drop(retiring);
+    if winner.cfg.use_tcp_mux && winner.cfg.ws_parallel > 1 {
+        let pending = mux_handshakes(&winner.cfg, usize::from(winner.cfg.ws_parallel.min(4) - 1));
+        fill_mux_pool(&winner.cfg, &winner.tcp, &winner.session, pool, serial, pending);
+    }
+    drop(slot);
     let old = baseline.clone();
     let client = Arc::downgrade(active);
     active.root.push_task(tokio::spawn(async move {
@@ -340,7 +358,34 @@ mod tests {
             assert!(!beats_baseline(value, 3.0));
         }
         assert!(beats_baseline(30.0, 3.0));
+        assert!(!beats_baseline(100.0, 0.0));
+        assert!(!beats_baseline(114.9, 100.0));
+        assert!(beats_baseline(115.0, 100.0));
+        assert!(beats_baseline(1.15, 1.0));
         assert_eq!(crate::yb_mesh::connection_peers(" tcp://selected:1234 "), vec!["tcp://selected:1234"]);
+    }
+
+    #[tokio::test]
+    async fn two_failed_baseline_handshakes_return_an_error_instead_of_zero_speed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = super::super::http_split_bypass_tests::dummy_http_cfg();
+        let client = Arc::make_mut(&mut cfg);
+        client.server_port = listener.local_addr().unwrap().port();
+        client.psk = Some("test-psk".into());
+        let baseline = Generation::new(cfg, String::new());
+        let (_stop, shutdown) = watch::channel(false);
+        let root = SessionGuard::new(shutdown.clone());
+        let decoy = Arc::new(RwLock::new(baseline.cfg.route.clone()));
+        let registration = ActiveClient::new(baseline.clone(), decoy, shutdown, root, false);
+        let reject = async {
+            for _ in 0..2 {
+                drop(listener.accept().await.unwrap());
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(measure_current(&registration.0, &baseline), reject)
+        }).await.expect("expected exactly two attempts against the local endpoint");
+        assert!(result.is_err());
     }
 
     async fn response(wire: &[u8], expected: usize, minimum: usize) -> anyhow::Result<f64> {
@@ -478,6 +523,8 @@ mod tests {
             echo(&mut tested, b"same tested mux after promotion").await;
             let mut fresh = open_echo(&client.snapshot(), destination).await;
             echo(&mut fresh, b"new flow through winner").await;
+            // A second scan must leave the previous generation and its streams intact.
+            assert!(swap_active_mesh_peer(&endpoint.to_string()).await.is_err());
             echo(&mut existing, b"old flow drains during promotion").await;
             assert!(promote(client, &baseline, winner.clone(), 66.0).await.is_err());
             assert!(Arc::ptr_eq(&client.snapshot(), &winner));
@@ -492,6 +539,55 @@ mod tests {
             echoes.abort();
             exit.shutdown().await;
         }).await.expect("local mesh promotion regression timed out");
+    }
+
+    #[tokio::test]
+    async fn promotion_fills_parallel_sessions_without_replacing_the_trial() {
+        let _registry = REGISTRY_TEST.lock().await;
+        timeout(Duration::from_secs(30), async {
+            let peer = format!("tcp://127.0.0.1:{}", port());
+            let exit = MeshNode::start(vec![], vec![peer.clone()]).await.unwrap();
+            let listener = exit.netstack.listen_tcp(18449).unwrap();
+            let endpoint = SocketAddrV6::new(exit.netstack.our_addr, 18449, 0, 0);
+            let (mut winner, first) = tokio::join!(prepared_generation(peer, endpoint), listener.accept());
+            let _tested_stream = first.unwrap();
+            let cfg = Arc::make_mut(&mut Arc::get_mut(&mut winner).unwrap().cfg);
+            cfg.ws_parallel = 3;
+            cfg.psk = Some("test-psk".into());
+            let sessions = winner.tcp.lock().await.as_ref().unwrap().sessions.clone();
+            let tested_id = sessions.lock().await[0].0;
+            let mut initial = super::super::http_split_bypass_tests::dummy_http_cfg();
+            let node = Arc::new(MeshNode::start(vec![], vec![]).await.unwrap());
+            Arc::make_mut(&mut initial).route = ServerRoute::Mesh { node, endpoint };
+            let baseline = Generation::new(initial, String::new());
+            let (_stop, shutdown) = watch::channel(false);
+            let root = SessionGuard::new(shutdown.clone());
+            let decoy = Arc::new(RwLock::new(baseline.cfg.route.clone()));
+            let registration = ActiveClient::new(baseline.clone(), decoy, shutdown, root.clone(), true);
+            promote(&registration.0, &baseline, winner.clone(), 42.0).await.unwrap();
+
+            // Secondary connections go through the winner's mesh, TLS and v3 handshake.
+            let tls = tokio_rustls::TlsAcceptor::from(crate::tls_util::server_self_signed("localhost").unwrap());
+            let mut peers = Vec::new();
+            for _ in 0..2 {
+                let stream = tls.accept(listener.accept().await.unwrap()).await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let hello = ws.next().await.unwrap().unwrap().into_data();
+                let random = crypto_layer::parse_hello_v3(&hello).unwrap();
+                let (ack, _) = crypto_layer::build_ack("test-psk", "default", &random).unwrap();
+                ws.send(Message::Binary(ack.into())).await.unwrap();
+                peers.push(ws);
+            }
+            let _filled = winner.session.mux_connect_serial.lock().await;
+            let ids: Vec<_> = sessions.lock().await.iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids.len(), 3);
+            assert!(ids.contains(&tested_id));
+            drop(registration);
+            root.abort_all().await;
+            baseline.close().await;
+            winner.close().await;
+            exit.shutdown().await;
+        }).await.expect("parallel sessions did not join the promoted pool");
     }
 
     #[tokio::test]

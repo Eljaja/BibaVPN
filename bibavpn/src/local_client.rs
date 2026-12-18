@@ -1,5 +1,6 @@
 //! Shared SOCKS5 / HTTP CONNECT front-end for desktop binary and Android JNI.
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -762,45 +763,16 @@ async fn connect_tcp_mux_handle_attempts(
     let n = cfg.ws_parallel.clamp(1, 4) as usize;
     let mut last_err = None;
     for attempt in 0..max_attempts {
-        let mut pending = FuturesUnordered::new();
-        for _ in 0..n {
-            let cfg = cfg.clone();
-            pending.push(async move { prepare_mux_connection(&cfg).await });
-        }
+        let mut pending = mux_handshakes(cfg, n);
         match next_mux_ready(&mut pending, &mut shutdown).await {
             Ok(ready) => {
                 let mut slot = tcp_mux_slot.lock().await;
                 let pool = TcpMuxSessionPool::new_empty();
                 publish_mux_connection(ready, cfg, tcp_mux_slot, session, &pool).await;
-                let expected = pool.sessions.clone();
-                let mut ended = pool.ended.subscribe();
+                fill_mux_pool(cfg, tcp_mux_slot, session, &pool, serial, pending);
                 *slot = Some(pool);
                 drop(slot);
                 session.mux_ready.notify_waiters();
-                // Transfer the same serialization guard to the bounded fill task.
-                // No connection task has been spawned before the first success.
-                let cfg = cfg.clone();
-                let slot = tcp_mux_slot.clone();
-                let session_task = session.clone();
-                session.push_task(tokio::spawn(async move {
-                    let _serial = serial;
-                    loop {
-                        let Some((ready, current)) = next_pool_mux_ready(
-                            &mut pending,
-                            &mut shutdown,
-                            &mut ended,
-                            &slot,
-                            &expected,
-                        )
-                        .await
-                        else {
-                            break;
-                        };
-                        let pool = current.as_ref().expect("validated current pool");
-                        publish_mux_connection(ready, &cfg, &slot, &session_task, pool).await;
-                    }
-                    // Dropping pending closes unfinished sockets, including stalled handshakes.
-                }));
                 return Ok(());
             }
             Err(error) => last_err = Some(error),
@@ -815,6 +787,47 @@ async fn connect_tcp_mux_handle_attempts(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("tcp mux: connect failed")))
 }
 
+type PreparedMux = (ClientWs, Option<SharedCrypto>);
+
+fn mux_handshakes(
+    cfg: &Arc<ClientCfg>,
+    count: usize,
+) -> FuturesUnordered<impl Future<Output = anyhow::Result<PreparedMux>> + 'static> {
+    (0..count).map(|_| {
+        let cfg = cfg.clone();
+        async move { prepare_mux_connection(&cfg).await }
+    }).collect()
+}
+
+// The slot stays locked until this task subscribes to the exact pool it will fill.
+fn fill_mux_pool(
+    cfg: &Arc<ClientCfg>,
+    slot: &TcpMuxSlot,
+    session: &SessionGuard,
+    pool: &TcpMuxSessionPool,
+    serial: tokio::sync::OwnedMutexGuard<()>,
+    mut pending: FuturesUnordered<impl Future<Output = anyhow::Result<PreparedMux>> + Send + 'static>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let expected = pool.sessions.clone();
+    let mut ended = pool.ended.subscribe();
+    let mut shutdown = session.shutdown_rx();
+    let cfg = cfg.clone();
+    let slot = slot.clone();
+    let owner = session.clone();
+    session.push_task(tokio::spawn(async move {
+        let _serial = serial;
+        while let Some((ready, current)) = next_pool_mux_ready(
+            &mut pending, &mut shutdown, &mut ended, &slot, &expected,
+        ).await {
+            let pool = current.as_ref().expect("validated current pool");
+            publish_mux_connection(ready, &cfg, &slot, &owner, pool).await;
+        }
+    }));
+}
+
 /// The same bounded, completion-ordered batch serves both PSK and REALITY.
 /// Caller cancellation drops the batch; after publication SessionGuard owns it.
 async fn next_mux_ready<F, T>(
@@ -822,7 +835,7 @@ async fn next_mux_ready<F, T>(
     shutdown: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<T>
 where
-    F: std::future::Future<Output = anyhow::Result<T>>,
+    F: Future<Output = anyhow::Result<T>>,
 {
     let mut last_error = None;
     loop {
@@ -854,7 +867,7 @@ async fn next_pool_mux_ready<'a, F, T>(
     expected: &Arc<Mutex<Vec<(u64, tcp_mux::TcpMuxClientHandle)>>>,
 ) -> Option<(T, tokio::sync::MutexGuard<'a, Option<TcpMuxSessionPool>>)>
 where
-    F: std::future::Future<Output = anyhow::Result<T>>,
+    F: Future<Output = anyhow::Result<T>>,
 {
     let ready = tokio::select! {
         biased;
@@ -871,7 +884,7 @@ where
 
 async fn prepare_mux_connection(
     cfg: &ClientCfg,
-) -> anyhow::Result<(ClientWs, Option<SharedCrypto>)> {
+) -> anyhow::Result<PreparedMux> {
     if cfg.reality_target.is_some() {
         let mut ws = dial_outer_wss(cfg, "REALITY mux").await?;
         reality_client_handshake(&mut ws, cfg).await?;
@@ -907,7 +920,7 @@ async fn prepare_mux_connection(
 // Caller holds the slot lock through registration, so a fast-ending endpoint
 // cannot remove itself before it has been published.
 async fn publish_mux_connection(
-    (ws, crypto): (ClientWs, Option<SharedCrypto>),
+    (ws, crypto): PreparedMux,
     cfg: &ClientCfg,
     slot: &TcpMuxSlot,
     session: &SessionGuard,

@@ -75,7 +75,9 @@ Import the resulting invitation and enable **biba://mash** on the connection scr
 
 **Choosing a peer.** On desktop and Android, select **swap-peer** while connected. The client tests peers one at a time by downloading up to 8 MiB per measurement from `speed.cloudflare.com` through the authenticated tunnel. A scan can take 110 seconds. Disconnect to cancel it.
 
-The client saves a peer only if it measures a faster route. The VPN exit stays the same. Existing connections have 15 seconds to finish on the old route. On startup, the saved peer gets six seconds to connect, then the regular pool gets up to twelve seconds. Set `BIBA_YB_MESH_PEERS` on the client to supply a comma-separated list of TCP or TLS peer URLs.
+The client retries a failed measurement of the current route once. If both attempts fail, it keeps that route. A peer must be at least 15% faster to replace it. The VPN exit stays the same. With TCP multiplexing, the client keeps the tested session and opens the remaining `ws_parallel` connections in the background. Existing connections have 15 seconds to finish on the old route. Wait for that interval to end before starting another scan.
+
+On startup, the saved peer gets six seconds to connect, then the regular pool gets up to twelve seconds. Set `BIBA_YB_MESH_PEERS` on the client to supply a comma-separated list of TCP or TLS peer URLs.
 
 **Server maintenance**
 

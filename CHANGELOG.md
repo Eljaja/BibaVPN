@@ -2,13 +2,15 @@
 
 ## Unreleased
 
+- Mesh TCP forwarders now deliver replies after the client half-closes its request. Stopping a listener releases its port and pending sockets. Idle mesh shutdown no longer waits for the packet reader timeout.
+- Mesh startup resolves up to four peers at once and registers them in configuration order. Compose passes `BIBA_YB_MESH_FORWARD_PORT` to the mesh sidecar.
 - The HTTP proxy routes each request on a persistent connection separately, including pipelined requests and bracketed IPv6 destinations. Fragmented health requests stay local. Desktop recovery probes have bounded response times.
 - HTTP CONNECT and SOCKS5 now wait for the destination TCP connection. Updated mux servers confirm each requested connection. Upgrade REALITY servers before upgrading clients.
 - Mesh TCP expires silent connections 120 seconds after the last peer response even when the local endpoint keeps writing.
 - Linux disconnect preserves unrelated proxy settings. Session updates use D-Bus and limit each `NO_PROXY` value to 16 KiB while keeping all exclusions in GSettings and the local proxy.
 - `start.sh` detects a single public VPS address or asks for `BIBA_INVITE_PUBLIC` before replacing credentials.
 - Fixed Linux connection failures with large split-tunnel exclusion lists (`Argument list too long`). Proxy settings are written directly through GLib/GSettings, preserving the selected entries and restoring previous values without passing the list through process arguments.
-- Added **swap-peer** beside **biba://mash** on the connection screen for desktop and Android. It compares download throughput through authenticated, isolated mesh routes, promotes a faster tested node without changing the VPN exit, and saves that peer in the profile. Errors and scans without an improvement retain the current route; disconnect cancels scanning.
+- Added **swap-peer** beside **biba://mash** on desktop and Android. The client retries a failed baseline once and switches only for a download gain of at least 15%. It saves the selected peer, keeps its tested connection and restores parallel mux sessions in the background. Disconnect cancels scanning.
 - Saved mesh peers are tried alone on startup, with bounded recovery through the standard mesh peer pool if unavailable. Old connections drain for up to fifteen seconds after switching; retired UDP associations close so clients can reconnect. Trial teardown now joins mesh background tasks and releases reference cycles.
 - Removed explanatory copy from the connection screen.
 - Added **Check all profiles** to Profiles, with Russian and English progress, per-profile results, and a stop action. Profiles are checked sequentially using their saved credentials and transport settings; a working result requires an HTTP 204 response from a connectivity endpoint through an authenticated tunnel. Each attempt allows up to 18 seconds for tunnel startup, 12 seconds for outbound responses, and 3 seconds for cleanup.
