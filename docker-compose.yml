@@ -52,6 +52,8 @@ services:
     profiles: [yb-mesh]
     image: bibavpn-yb-mesh
     network_mode: "service:biba-server"
+    environment:
+      BIBA_YB_MESH_FORWARD_PORT: "${BIBA_YB_MESH_FORWARD_PORT:-8443}"
     depends_on:
       - biba-server
     volumes:

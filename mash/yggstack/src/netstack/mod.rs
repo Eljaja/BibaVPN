@@ -322,6 +322,18 @@ impl NetstackState {
         }
     }
 
+    /// Accepted streams have left the queue and own their sockets independently.
+    fn release_listener(&mut self, listener: TcpListenerEntry) {
+        for (handle, _) in listener.listen_pool {
+            self.sockets.remove(handle);
+        }
+        // Liveness tracking starts when a handshake enters the accept queue.
+        for handle in listener.accept_queue {
+            self.tcp_liveness.remove(handle);
+            self.sockets.remove(handle);
+        }
+    }
+
     /// Stop accepting work and release sockets without a live stream owner.
     /// Live streams keep their handles until Drop, even across shutdown.
     fn close(&mut self) -> Vec<Waker> {
@@ -334,14 +346,9 @@ impl NetstackState {
                 socket.abort();
             }
         }
-        for mut listener in self.listeners.drain(..) {
+        for mut listener in std::mem::take(&mut self.listeners) {
             wakers.append(&mut listener.accept_wakers);
-            for (handle, _) in listener.listen_pool {
-                self.sockets.remove(handle);
-            }
-            for handle in listener.accept_queue {
-                self.sockets.remove(handle);
-            }
+            self.release_listener(listener);
         }
         for (handle, _) in self.closing.drain(..) {
             self.sockets.remove(handle);
@@ -451,14 +458,14 @@ impl YggNetstack {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 loop {
-                    match rwc2.read(&mut buf).await {
-                        Ok(data)
-                            if !data.is_empty() && pkt_tx.send(data.to_vec()).await.is_err() =>
-                        {
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(_) => break,
+                    // The poller drops pkt_rx on shutdown, even on an idle link.
+                    let result = tokio::select! {
+                        _ = pkt_tx.closed() => break,
+                        result = rwc2.read(&mut buf) => result,
+                    };
+                    let Ok(data) = result else { break };
+                    if !data.is_empty() && pkt_tx.send(data.to_vec()).await.is_err() {
+                        break;
                     }
                 }
             })
@@ -653,6 +660,9 @@ impl YggNetstack {
             let mut s = lock_state(&self.state);
             if s.closed {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "netstack closed"));
+            }
+            if s.listeners.iter().any(|entry| entry.listen_ep.port == port) {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, "TCP port already in use"));
             }
             // Validate the endpoint on the first socket so listen() errors
             // surface as before, then fill out the pool.
@@ -948,6 +958,17 @@ impl TcpListener {
             Poll::Pending
         })
         .await
+    }
+}
+
+impl Drop for TcpListener {
+    fn drop(&mut self) {
+        let mut s = lock_state(&self.state);
+        // Shutdown may already have removed the entry and released its sockets.
+        if let Some(i) = s.listeners.iter().position(|e| e.listen_ep.port == self.port) {
+            let listener = s.listeners.swap_remove(i);
+            s.release_listener(listener);
+        }
     }
 }
 
@@ -1388,6 +1409,63 @@ mod tests {
         assert_eq!(lock_state(&server.state).sockets.iter().count(), 0);
     }
 
+    #[test]
+    fn tcp_listener_reserves_port_until_dropped() {
+        let server = isolated_netstack(2);
+        let listener = server.listen_tcp(18185).unwrap();
+        assert!(matches!(
+            server.listen_tcp(18185),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse
+        ));
+        assert_eq!(lock_state(&server.state).sockets.iter().count(), LISTEN_POOL);
+        drop(listener);
+        assert!(lock_state(&server.state).listeners.is_empty());
+        assert_eq!(lock_state(&server.state).sockets.iter().count(), 0);
+        let _rebound = server.listen_tcp(18185).unwrap();
+        assert_eq!(lock_state(&server.state).sockets.iter().count(), LISTEN_POOL);
+    }
+
+    #[tokio::test]
+    async fn listener_drop_releases_queued_connections_and_preserves_accepted_streams() {
+        let client = isolated_netstack(1);
+        let server = isolated_netstack(2);
+        let listener = server.listen_tcp(18185).unwrap();
+        let remote = SocketAddr::new(server.our_addr.into(), 18185);
+        let mut outgoing = Vec::new();
+        for port in [49152, 49153] {
+            let mut dial = Box::pin(client.dial_tcp(remote));
+            assert!(poll_once(dial.as_mut()).is_pending());
+            lock_state(&client.state).pending_connects[0].local_port = port;
+            exchange_at(&client, &server, 0);
+            let Poll::Ready(Ok(stream)) = poll_once(dial.as_mut()) else {
+                panic!("dial did not establish");
+            };
+            outgoing.push(stream);
+        }
+        assert_eq!(lock_state(&server.state).listeners[0].accept_queue.len(), 2);
+        let incoming = listener.accept().await.unwrap();
+        drop(listener);
+        assert_eq!(lock_state(&server.state).sockets.iter().count(), 1);
+
+        // Reuse the queued socket's handle. Its old deadline must not abort
+        // a new listening socket or cause the pool to grow a replacement.
+        let rebound = server.listen_tcp(18185).unwrap();
+        outgoing[0].write_all(b"kept").await.unwrap();
+        exchange_at(&client, &server, 100);
+        packets_at(&server, TCP_TIMEOUT.as_millis() as i64);
+        {
+            let state = lock_state(&server.state);
+            assert_eq!(state.sockets.iter().count(), LISTEN_POOL + 1);
+            let socket = state.sockets.get::<tcp::Socket>(incoming.handle);
+            assert_eq!(socket.state(), tcp::State::Established);
+            assert_eq!(socket.recv_queue(), 4);
+        }
+        server.shutdown().await;
+        drop(rebound);
+        drop(incoming);
+        assert_eq!(lock_state(&server.state).sockets.iter().count(), 0);
+    }
+
     #[tokio::test]
     async fn shutdown_wakes_accept_and_rejects_late_accept_and_listen() {
         let server = isolated_netstack(2);
@@ -1560,6 +1638,17 @@ mod tests {
             None,
         );
         (core, netstack)
+    }
+
+    #[tokio::test]
+    async fn idle_shutdown_does_not_wait_for_reader_abort_grace() {
+        let (core, netstack) = node().await;
+        tokio::task::yield_now().await;
+        let start = std::time::Instant::now();
+        netstack.shutdown().await;
+        let elapsed = start.elapsed();
+        let _ = core.close().await;
+        assert!(elapsed < Duration::from_secs(1), "idle shutdown took {elapsed:?}");
     }
 
     #[tokio::test]

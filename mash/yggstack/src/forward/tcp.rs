@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
@@ -94,21 +95,12 @@ async fn forward_local_tcp(
     client: TcpStream,
     netstack: Arc<YggNetstack>,
     target: SocketAddr,
-    mut stop: broadcast::Receiver<()>,
+    stop: broadcast::Receiver<()>,
     entry: Arc<ListenerStats>,
 ) -> std::io::Result<()> {
     let _guard = ConnGuard::new(entry.clone());
     let ygg = netstack.dial_tcp(target).await?;
-    let (cr, mut cw) = client.into_split();
-    let (mut yr, mut yw) = tokio::io::split(ygg);
-    tokio::select! {
-        _ = stop.recv() => {}
-        // client → ygg: written to the Yggdrasil leg, counts as TX
-        _ = counting_copy(cr, &mut yw, entry.clone(), Dir::Tx) => {}
-        // ygg → client: read from the Yggdrasil leg, counts as RX
-        _ = counting_copy(&mut yr, &mut cw, entry, Dir::Rx) => {}
-    }
-    Ok(())
+    relay_tcp(client, ygg, stop, entry).await
 }
 
 /// Start a remote-tcp forwarder.
@@ -177,22 +169,38 @@ pub fn spawn_remote_tcp(
 async fn forward_remote_tcp(
     ygg_stream: crate::netstack::TcpStream,
     target: SocketAddr,
-    mut stop: broadcast::Receiver<()>,
+    stop: broadcast::Receiver<()>,
     entry: Arc<ListenerStats>,
 ) -> std::io::Result<()> {
     let _guard = ConnGuard::new(entry.clone());
     let local = connect_local(target).await?;
-    let (lr, mut lw) = local.into_split();
-    let (mut yr, mut yw) = tokio::io::split(ygg_stream);
     tracing::debug!("rtcp conn: relaying from ygg (local={})", target);
+    relay_tcp(local, ygg_stream, stop, entry).await
+}
+
+async fn relay_tcp(
+    mut local: TcpStream,
+    ygg: crate::netstack::TcpStream,
+    mut stop: broadcast::Receiver<()>,
+    entry: Arc<ListenerStats>,
+) -> std::io::Result<()> {
+    let (lr, mut lw) = local.split();
+    let (yr, mut yw) = tokio::io::split(ygg);
+    // A clean EOF only ends one direction. Forward its FIN so the peer can
+    // finish reading the request and still send a response on the other half.
+    let tx_entry = entry.clone();
+    let tx = async {
+        counting_copy(lr, &mut yw, tx_entry, Dir::Tx).await?;
+        yw.shutdown().await
+    };
+    let rx = async {
+        counting_copy(yr, &mut lw, entry, Dir::Rx).await?;
+        lw.shutdown().await
+    };
     tokio::select! {
-        _ = stop.recv() => { tracing::debug!("rtcp conn: stop received"); }
-        // ygg → local: read from the Yggdrasil leg, counts as RX
-        r = counting_copy(&mut yr, &mut lw, entry.clone(), Dir::Rx) => { tracing::debug!("rtcp conn: ygg→local done {:?}", r); }
-        // local → ygg: written to the Yggdrasil leg, counts as TX
-        r = counting_copy(lr, &mut yw, entry, Dir::Tx) => { tracing::debug!("rtcp conn: local→ygg done {:?}", r); }
+        _ = stop.recv() => Ok(()),
+        result = async { tokio::try_join!(tx, rx) } => result.map(|_| ()),
     }
-    Ok(())
 }
 
 async fn connect_local(target: SocketAddr) -> std::io::Result<TcpStream> {
