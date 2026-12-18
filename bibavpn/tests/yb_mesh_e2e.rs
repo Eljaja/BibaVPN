@@ -1,6 +1,8 @@
 //! Real Biba SOCKS tunnel through two local mesh nodes; the configured public IP is unreachable.
+use bibavpn::yb_mesh::MeshNode;
 use std::{net::TcpListener as StdListener, process::{Child, Command, Stdio}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream, UdpSocket}, time::{sleep, timeout}};
+use yggstack::{forward::tcp::{spawn_local_tcp, spawn_remote_tcp}, mapping::TcpMapping, stats::ListenerStatsRegistry};
 
 struct Process(Child);
 impl Drop for Process { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
@@ -49,18 +51,14 @@ async fn run_mesh_tunnel(no_mux: bool) {
     let server_port = server_reserved.local_addr().unwrap().port();
     let socks_port = socks_reserved.local_addr().unwrap().port();
     drop(peer_reserved);
-    let node = bibavpn::yb_mesh::MeshNode::start(vec![], vec![format!("tcp://127.0.0.1:{peer_port}")]).await.unwrap();
-    let listener = node.netstack.listen_tcp(18443).unwrap();
-    let forward = tokio::spawn(async move {
-        loop {
-            let mut incoming = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                if let Ok(mut outgoing) = TcpStream::connect(("127.0.0.1", server_port)).await {
-                    let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
-                }
-            });
-        }
-    });
+    let node = MeshNode::start(vec![], vec![format!("tcp://127.0.0.1:{peer_port}")]).await.unwrap();
+    let mapping = TcpMapping {
+        listen: (node.netstack.our_addr, 18443).into(),
+        target: ([127, 0, 0, 1], server_port).into(),
+    };
+    let endpoint = mapping.listen.to_string();
+    let (stop, _) = tokio::sync::broadcast::channel(1);
+    let (_, forward) = spawn_remote_tcp(node.netstack.clone(), mapping, stop.clone(), ListenerStatsRegistry::new());
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let echo_port = echo.local_addr().unwrap().port();
     let echo_task = tokio::spawn(async move {
@@ -78,7 +76,6 @@ async fn run_mesh_tunnel(no_mux: bool) {
             sleep(Duration::from_millis(50)).await;
         }
     }).await.unwrap();
-    let endpoint = format!("[{}]:18443", node.netstack.our_addr);
     drop(socks_reserved);
     let mut client = start_client(peer_port, &endpoint, socks_port, no_mux);
     timeout(Duration::from_secs(30), async {
@@ -110,7 +107,9 @@ async fn run_mesh_tunnel(no_mux: bool) {
         echo_task.await.unwrap();
     }).await.expect("mesh UDP tunnel timed out");
     echo_task.await.unwrap();
-    forward.abort();
+    drop(client);
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), forward).await.expect("mesh forwarder did not stop").unwrap();
     node.shutdown().await;
 }
 
@@ -119,6 +118,74 @@ async fn mux_socks_uses_mesh_with_an_unreachable_public_server() { run_mesh_tunn
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nonmux_socks_uses_mesh_with_an_unreachable_public_server() { run_mesh_tunnel(true).await; }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mesh_tcp_forwarders_deliver_reply_after_client_half_close() {
+    timeout(Duration::from_secs(30), async {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = format!("tcp://127.0.0.1:{}", unused_port());
+        let server = MeshNode::start(vec![], vec![peer.clone()]).await.unwrap();
+        let endpoint = (server.netstack.our_addr, 18445).into();
+        let (stop, _) = tokio::sync::broadcast::channel(1);
+        let stats = ListenerStatsRegistry::new();
+        let (_, remote) = spawn_remote_tcp(
+            server.netstack.clone(),
+            TcpMapping { listen: endpoint, target: backend.local_addr().unwrap() },
+            stop.clone(), stats.clone(),
+        );
+        let client = MeshNode::start(vec![peer], vec![]).await.unwrap();
+        while client.connected_peers().await == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let listen = ([127, 0, 0, 1], unused_port()).into();
+        let (_, local) = spawn_local_tcp(
+            client.netstack.clone(),
+            TcpMapping { listen, target: endpoint },
+            stop.clone(), stats.clone(),
+        );
+        // Each listener subscribes to stop only after binding its socket.
+        while stop.receiver_count() < 2 {
+            assert!(!remote.is_finished() && !local.is_finished(), "mesh forwarder failed to bind");
+            tokio::task::yield_now().await;
+        }
+        let mut outgoing = TcpStream::connect(listen).await.unwrap();
+        let (mut incoming, _) = backend.accept().await.unwrap();
+        let request = b"reply after EOF";
+        outgoing.write_all(request).await.unwrap();
+        outgoing.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        incoming.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, request);
+
+        // The reply spans multiple 64 KiB copies and must end with a FIN.
+        let reply = vec![0x5a; 128 * 1024 + 17];
+        let mut response = Vec::new();
+        let (sent, read) = tokio::join!(
+            async { incoming.write_all(&reply).await?; incoming.shutdown().await },
+            outgoing.read_to_end(&mut response),
+        );
+        sent.unwrap();
+        assert_eq!(read.unwrap(), reply.len());
+        assert_eq!(response, reply);
+
+        let listeners: Vec<serde_json::Value> = serde_json::from_str(&stats.to_json()).unwrap();
+        assert_eq!(listeners.len(), 2);
+        for listener in listeners {
+            let (tx, rx) = match listener["Kind"].as_str().unwrap() {
+                "local-tcp" => (request.len(), reply.len()),
+                "remote-tcp" => (reply.len(), request.len()),
+                kind => panic!("unexpected listener {kind}"),
+            };
+            assert_eq!(listener["TXBytes"], tx);
+            assert_eq!(listener["RXBytes"], rx);
+        }
+        stop.send(()).unwrap();
+        local.await.unwrap();
+        remote.await.unwrap();
+        client.shutdown().await;
+        server.shutdown().await;
+    }).await.expect("mesh TCP half-close timed out");
+}
 
 async fn active_server_sessions(metrics_port: u16) -> u64 {
     timeout(Duration::from_secs(2), async {

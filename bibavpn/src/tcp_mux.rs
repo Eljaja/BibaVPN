@@ -29,16 +29,24 @@ pub const MUX_FLAG_CLOSE: u8 = 0x04;
 pub const MUX_FLAG_RST: u8 = 0x08;
 pub const MUX_FLAG_WIN: u8 = 0x10;
 
-pub const MUX_INITIAL_WINDOW: u32 = 1024 * 1024;
+const MIB: u32 = 1024 * 1024;
+pub const MUX_INITIAL_WINDOW: u32 = 2 * MIB;
+const MAX_ADAPTIVE_WINDOW: u32 = 4 * MIB;
 
-/// Local receive allowance per stream. Each session reserves at most 64 MiB.
+/// Omitted windows start at 2 MiB and may grow to 4 MiB. Explicit values are fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(try_from = "u8")]
-pub struct MuxWindow(u8);
+pub struct MuxWindow {
+    initial: u32,
+    adaptive: bool,
+}
 
 impl Default for MuxWindow {
     fn default() -> Self {
-        Self(1)
+        Self {
+            initial: MUX_INITIAL_WINDOW,
+            adaptive: true,
+        }
     }
 }
 
@@ -46,7 +54,10 @@ impl TryFrom<u8> for MuxWindow {
     type Error = String;
     fn try_from(mib: u8) -> Result<Self, Self::Error> {
         if (1..=4).contains(&mib) {
-            Ok(Self(mib))
+            Ok(Self {
+                initial: u32::from(mib) * MIB,
+                adaptive: false,
+            })
         } else {
             Err("mux-window-mib must be between 1 and 4".into())
         }
@@ -65,7 +76,7 @@ impl std::str::FromStr for MuxWindow {
 
 impl MuxWindow {
     pub fn bytes(self) -> u32 {
-        u32::from(self.0) * MUX_INITIAL_WINDOW
+        self.initial
     }
 }
 
@@ -244,23 +255,20 @@ static TCP_MUX_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
 pub struct TcpMuxSessionPool {
     pub sessions: Arc<Mutex<Vec<(u64, TcpMuxClientHandle)>>>,
     next: AtomicUsize,
-    pub(crate) ended: watch::Sender<bool>,
+    /// Updated under the slot lock. Zero after publication ends this pool's lifetime.
+    pub(crate) size: watch::Sender<usize>,
 }
 
 impl TcpMuxSessionPool {
     pub fn new_empty() -> Self {
-        Self {
-            sessions: Arc::new(Mutex::new(Vec::new())),
-            next: AtomicUsize::new(0),
-            ended: watch::channel(false).0,
-        }
+        Self::from_sessions(Vec::new())
     }
 
     pub fn from_sessions(sessions: Vec<(u64, TcpMuxClientHandle)>) -> Self {
         Self {
+            size: watch::channel(sessions.len()).0,
             sessions: Arc::new(Mutex::new(sessions)),
             next: AtomicUsize::new(0),
-            ended: watch::channel(false).0,
         }
     }
 
@@ -289,9 +297,12 @@ pub(crate) async fn prune_stopped_mux_sessions(slot: &TcpMuxClientSlot) {
     let mut current = slot.lock().await;
     let Some(pool) = current.as_ref() else { return };
     let mut sessions = pool.sessions.lock().await;
+    let before = sessions.len();
     sessions.retain(|(_, handle)| handle.endpoint.load().is_some());
+    if sessions.len() != before {
+        pool.size.send_replace(sessions.len());
+    }
     if sessions.is_empty() {
-        pool.ended.send_replace(true);
         drop(sessions);
         *current = None;
     }
@@ -306,8 +317,10 @@ pub async fn remove_mux_session(slot: &TcpMuxClientSlot, session_id: u64) {
     let mut v = pool.sessions.lock().await;
     let before = v.len();
     v.retain(|(id, _)| *id != session_id);
+    if v.len() != before {
+        pool.size.send_replace(v.len());
+    }
     if v.is_empty() {
-        pool.ended.send_replace(true);
         drop(v);
         *g = None;
         info!("tcp mux: all {before} session(s) ended; slot cleared for reconnect");

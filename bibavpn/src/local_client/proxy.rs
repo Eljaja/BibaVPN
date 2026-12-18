@@ -3,11 +3,19 @@ use super::*;
 use http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty};
 use hyper::body::Incoming;
+use hyper::client::conn::http1::{handshake, SendRequest};
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 type ProxyBody = UnsyncBoxBody<Bytes, hyper::Error>;
+
+struct HttpUpstream {
+    host: String,
+    port: u16,
+    direct: bool,
+    sender: SendRequest<Incoming>,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum ConnectReply {
@@ -209,13 +217,21 @@ impl Proxy {
     pub(super) async fn serve_http(self, local: TcpStream, prefix: Vec<u8>) -> anyhow::Result<()> {
         let (reader, writer) = local.into_split();
         let stream = tokio::io::join(std::io::Cursor::new(prefix).chain(reader), writer);
+        // HTTP/1 forwards one request at a time. Keep only the last origin on
+        // this downstream socket. Dropping its sender closes the idle driver.
+        let upstream = Arc::new(Mutex::new(None));
         let service = hyper::service::service_fn(move |request| {
             let proxy = self.clone();
+            let upstream = upstream.clone();
             async move {
-                let response = proxy.forward(request).await.unwrap_or_else(|e| {
-                    debug!("HTTP forward failed: {e:#}");
-                    empty_response(StatusCode::BAD_GATEWAY)
-                });
+                let mut upstream = upstream.lock().await;
+                let response = proxy
+                    .forward(request, &mut upstream)
+                    .await
+                    .unwrap_or_else(|e| {
+                        debug!("HTTP forward failed: {e:#}");
+                        empty_response(StatusCode::BAD_GATEWAY)
+                    });
                 Ok::<_, Infallible>(response)
             }
         });
@@ -227,7 +243,11 @@ impl Proxy {
         Ok(())
     }
 
-    async fn forward(&self, req: Request<Incoming>) -> anyhow::Result<Response<ProxyBody>> {
+    async fn forward(
+        &self,
+        mut req: Request<Incoming>,
+        cached: &mut Option<HttpUpstream>,
+    ) -> anyhow::Result<Response<ProxyBody>> {
         let uri = req.uri();
         let Some(authority) = uri.authority() else {
             return Ok(empty_response(StatusCode::BAD_REQUEST));
@@ -243,37 +263,22 @@ impl Proxy {
         let port = authority
             .port_u16()
             .unwrap_or(if connect { 443 } else { 80 });
-        if self.cfg.direct(host) {
-            let stream = direct_socket(host, port).await?;
-            self.dispatch(req, stream).await
-        } else {
+        let direct = self.cfg.direct(host);
+        if connect {
+            // A persistent proxy connection can switch from plain HTTP to CONNECT.
+            *cached = None;
+            if direct {
+                let stream = direct_socket(host, port).await?;
+                return Ok(self.upgrade(req, stream));
+            }
             let stream = self.tunnel_socket(host, port).await?;
-            self.dispatch(req, stream).await
+            return Ok(self.upgrade(req, stream));
         }
-    }
 
-    async fn dispatch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-        &self,
-        mut req: Request<Incoming>,
-        mut stream: S,
-    ) -> anyhow::Result<Response<ProxyBody>> {
-        // A persistent proxy connection can switch from plain HTTP to CONNECT.
-        if req.method() == Method::CONNECT {
-            let upgraded = hyper::upgrade::on(&mut req);
-            self.session.push_task(tokio::spawn(async move {
-                if let Ok(local) = upgraded.await {
-                    let _ =
-                        tokio::io::copy_bidirectional(&mut TokioIo::new(local), &mut stream).await;
-                }
-            }));
-            return Ok(empty_response(StatusCode::OK));
-        }
-        let authority = req
-            .uri()
-            .authority()
-            .context("missing HTTP authority")?
-            .as_str()
-            .parse()?;
+        let mut upstream = self
+            .http_upstream(cached.take(), host, port, direct)
+            .await?;
+        let authority = authority.as_str().parse()?;
         *req.uri_mut() = req
             .uri()
             .path_and_query()
@@ -281,18 +286,67 @@ impl Proxy {
             .parse()?;
         strip_hop_headers(req.headers_mut());
         req.headers_mut().insert(header::HOST, authority);
-        req.headers_mut().insert(
-            header::CONNECTION,
-            header::HeaderValue::from_static("close"),
-        );
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+
+        // Once dispatched the origin might have processed the request. Never replay it.
+        let mut response = upstream.sender.send_request(req).await?;
+        *cached = Some(upstream);
+        strip_hop_headers(response.headers_mut());
+        Ok(response.map(BodyExt::boxed_unsync))
+    }
+
+    async fn http_upstream(
+        &self,
+        cached: Option<HttpUpstream>,
+        host: &str,
+        port: u16,
+        direct: bool,
+    ) -> anyhow::Result<HttpUpstream> {
+        if let Some(mut upstream) = cached {
+            if upstream.port == port
+                && upstream.direct == direct
+                && upstream.host.eq_ignore_ascii_case(host)
+                && upstream.sender.ready().await.is_ok()
+            {
+                return Ok(upstream);
+            }
+        }
+        let sender = if direct {
+            self.http_sender(direct_socket(host, port).await?).await?
+        } else {
+            self.http_sender(self.tunnel_socket(host, port).await?)
+                .await?
+        };
+        Ok(HttpUpstream {
+            host: host.to_owned(),
+            port,
+            direct,
+            sender,
+        })
+    }
+
+    async fn http_sender<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        stream: S,
+    ) -> anyhow::Result<SendRequest<Incoming>> {
+        let (sender, connection) = handshake(TokioIo::new(stream)).await?;
         self.session.push_task(tokio::spawn(async move {
             let _ = connection.await;
         }));
-        let mut response = sender.send_request(req).await?;
-        strip_hop_headers(response.headers_mut());
-        Ok(response.map(BodyExt::boxed_unsync))
+        Ok(sender)
+    }
+
+    fn upgrade<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        mut req: Request<Incoming>,
+        mut stream: S,
+    ) -> Response<ProxyBody> {
+        let upgraded = hyper::upgrade::on(&mut req);
+        self.session.push_task(tokio::spawn(async move {
+            if let Ok(local) = upgraded.await {
+                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(local), &mut stream).await;
+            }
+        }));
+        empty_response(StatusCode::OK)
     }
 }
 
@@ -346,4 +400,130 @@ async fn relay(
     remote.write_all(prefix).await?;
     tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    async fn downstream() -> BufReader<TcpStream> {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(proxy.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (local, _) = proxy.accept().await.unwrap();
+        let cfg = super::super::http_split_bypass_tests::dummy_http_cfg();
+        let (_stop, shutdown) = watch::channel(false);
+        tokio::spawn(handle_http_peer(
+            local,
+            cfg,
+            Arc::new(Mutex::new(None)),
+            SessionGuard::new(shutdown),
+        ));
+        BufReader::new(client)
+    }
+
+    async fn headers(peer: &mut BufReader<TcpStream>) -> String {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(peer.read_line(&mut head).await.unwrap(), 0, "EOF: {head}");
+        }
+        head
+    }
+
+    async fn request(client: &mut BufReader<TcpStream>, method: &str, host: &str, path: &str) {
+        let req = format!("{method} http://{host}/{path} HTTP/1.1\r\nHost: ignored\r\n\r\n");
+        client.write_all(req.as_bytes()).await.unwrap();
+    }
+
+    async fn expect_ok(client: &mut BufReader<TcpStream>) {
+        assert!(headers(client).await.starts_with("HTTP/1.1 200"));
+        let mut body = [0; 2];
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"ok");
+    }
+
+    #[tokio::test]
+    async fn eight_gets_reuse_one_upstream_until_downstream_closes() {
+        timeout(Duration::from_secs(3), async {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = origin.local_addr().unwrap().to_string();
+            let mut client = downstream().await;
+            request(&mut client, "GET", &host, "0").await;
+            let mut upstream = BufReader::new(origin.accept().await.unwrap().0);
+            for i in 0..8 {
+                if i > 0 {
+                    request(&mut client, "GET", &host, &i.to_string()).await;
+                }
+                let head = headers(&mut upstream).await;
+                assert!(head.starts_with(&format!("GET /{i} HTTP/1.1\r\n")));
+                assert!(head
+                    .to_ascii_lowercase()
+                    .contains(&format!("host: {host}\r\n")));
+                assert!(!head.to_ascii_lowercase().contains("connection: close"));
+                upstream.write_all(OK).await.unwrap();
+                expect_ok(&mut client).await;
+            }
+            drop(client);
+            assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn changing_host_or_port_releases_previous_upstream() {
+        timeout(Duration::from_secs(3), async {
+            let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = downstream().await;
+            let mut previous: Option<BufReader<TcpStream>> = None;
+            for (origin, host) in [(&a, "127.0.0.1"), (&a, "localhost"), (&b, "localhost")] {
+                let target = format!("{host}:{}", origin.local_addr().unwrap().port());
+                request(&mut client, "GET", &target, "x").await;
+                if let Some(mut old) = previous.take() {
+                    assert_eq!(old.read(&mut [0]).await.unwrap(), 0);
+                }
+                let mut upstream = BufReader::new(origin.accept().await.unwrap().0);
+                assert!(headers(&mut upstream).await.starts_with("GET /x "));
+                upstream.write_all(OK).await.unwrap();
+                expect_ok(&mut client).await;
+                previous = Some(upstream);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn origin_close_reconnects_but_dispatched_post_is_never_replayed() {
+        timeout(Duration::from_secs(3), async {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = origin.local_addr().unwrap().to_string();
+            let mut client = downstream().await;
+            request(&mut client, "GET", &host, "close").await;
+            let mut first = BufReader::new(origin.accept().await.unwrap().0);
+            assert!(headers(&mut first).await.starts_with("GET /close "));
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            expect_ok(&mut client).await;
+            request(&mut client, "GET", &host, "next").await;
+            let mut second = BufReader::new(origin.accept().await.unwrap().0);
+            assert!(headers(&mut second).await.starts_with("GET /next "));
+            second.write_all(OK).await.unwrap();
+            expect_ok(&mut client).await;
+
+            request(&mut client, "POST", &host, "once").await;
+            assert!(headers(&mut second).await.starts_with("POST /once "));
+            drop(second);
+            assert!(headers(&mut client).await.starts_with("HTTP/1.1 502"));
+        })
+        .await
+        .unwrap();
+    }
 }

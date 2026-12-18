@@ -562,6 +562,76 @@ impl ActiveLinks {
     }
 }
 
+/// A validated outbound peer, before duplicate detection and registration.
+pub(crate) struct PendingPeer {
+    uri: String,
+    url: Url,
+    options: LinkOptions,
+    host: String,
+    port: u16,
+    target: String,
+    use_tls: bool,
+    use_ws: bool,
+}
+
+impl PendingPeer {
+    pub(crate) fn parse(uri: &str) -> Result<Self, String> {
+        let url = Url::parse(uri).map_err(|e| format!("invalid URI: {}", e))?;
+        let (use_tls, use_ws) = match url.scheme() {
+            "tcp" => (false, false),
+            "tls" => (true, false),
+            #[cfg(feature = "ws")]
+            "ws" => (false, true),
+            #[cfg(feature = "ws")]
+            "wss" => (true, true),
+            #[cfg(feature = "quic")]
+            "quic" => (false, false),
+            #[cfg(not(feature = "ws"))]
+            "ws" | "wss" => {
+                return Err("ws/wss support not compiled in (enable the `ws` feature)".to_string())
+            }
+            #[cfg(not(feature = "quic"))]
+            "quic" => {
+                return Err("quic support not compiled in (enable the `quic` feature)".to_string())
+            }
+            scheme => return Err(format!("unsupported scheme: {}", scheme)),
+        };
+
+        let host = url.host_str().ok_or("missing host")?.to_string();
+        // `port_or_known_default()` so `ws://host` / `wss://host` infer 80/443.
+        // (The `url` crate omits a port equal to the scheme's known default, so
+        // even an explicit `wss://host:443` reports `port() == None`.)
+        let port = url.port_or_known_default().ok_or("missing port")?;
+        let target = format!("{}:{}", host, port);
+        let options = parse_link_options(&url)?;
+        Ok(Self {
+            uri: uri.to_owned(), url, options, host, port, target, use_tls, use_ws,
+        })
+    }
+
+    /// Resolution is only for duplicate detection. The reconnect loop still
+    /// dials the original target and retries DNS if the device is offline.
+    pub(crate) async fn resolve(self) -> (Self, Vec<SocketAddr>) {
+        let target = &self.target;
+        let resolved = match tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(target)).await {
+            Ok(Ok(addrs)) => {
+                let mut resolved: Vec<_> = addrs.collect();
+                resolved.sort_unstable();
+                resolved
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("DNS lookup failed for {} ({}), skipping duplicate check — will retry in reconnect loop", target, e);
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::warn!("DNS lookup timed out for {}, retrying in reconnect loop", target);
+                Vec::new()
+            }
+        };
+        (self, resolved)
+    }
+}
+
 struct PeerEntry {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
@@ -573,7 +643,7 @@ pub struct Links {
     active: ActiveLinks,
     peers: HashMap<String, PeerEntry>,
     /// Track resolved IP:port to detect duplicate peers (e.g., same host via IP and domain)
-    peer_addrs: HashMap<String, String>, // "IP:port" -> original URI
+    peer_addrs: HashMap<SocketAddr, String>,
     listeners: HashMap<String, (CancellationToken, JoinHandle<()>)>,
     rate_handle: Option<JoinHandle<()>>,
     /// Notifier to wake all sleeping reconnect loops immediately.
@@ -827,76 +897,37 @@ impl Links {
         Ok(())
     }
 
-    /// Add a persistent peer to connect to.
-    pub async fn add_peer(&mut self, uri: &str) -> Result<(), String> {
+    pub(crate) fn check_new_peer(&self, uri: &str) -> Result<(), String> {
         if self.peers.contains_key(uri) {
             return Err("peer already exists".to_string());
         }
+        Ok(())
+    }
 
-        let url = Url::parse(uri).map_err(|e| format!("invalid URI: {}", e))?;
-        let scheme = url.scheme().to_string();
-        // `use_quic` is only read when the quic feature is enabled.
-        #[cfg_attr(not(feature = "quic"), allow(unused_variables))]
-        let (use_tls, use_ws, use_quic) = match scheme.as_str() {
-            "tcp" => (false, false, false),
-            "tls" => (true, false, false),
-            #[cfg(feature = "ws")]
-            "ws" => (false, true, false),
-            #[cfg(feature = "ws")]
-            "wss" => (true, true, false),
-            #[cfg(feature = "quic")]
-            "quic" => (false, false, true),
-            #[cfg(not(feature = "ws"))]
-            "ws" | "wss" => {
-                return Err("ws/wss support not compiled in (enable the `ws` feature)".to_string())
-            }
-            #[cfg(not(feature = "quic"))]
-            "quic" => {
-                return Err("quic support not compiled in (enable the `quic` feature)".to_string())
-            }
-            _ => return Err(format!("unsupported scheme: {}", scheme)),
-        };
+    /// Add a persistent peer to connect to.
+    pub async fn add_peer(&mut self, uri: &str) -> Result<(), String> {
+        self.check_new_peer(uri)?;
+        let (peer, resolved) = PendingPeer::parse(uri)?.resolve().await;
+        self.register_peer(peer, resolved).await
+    }
 
-        let host = url.host_str().ok_or("missing host")?.to_string();
-        // `port_or_known_default()` so `ws://host` / `wss://host` infer 80/443.
-        // (The `url` crate omits a port equal to the scheme's known default, so
-        // even an explicit `wss://host:443` reports `port() == None`.)
-        let port = url.port_or_known_default().ok_or("missing port")?;
-        let target = format!("{}:{}", host, port);
-
-        // Attempt DNS resolution for duplicate detection.
-        // If DNS fails (e.g. device is offline), skip the check and let the
-        // reconnect loop retry DNS + connect with its own backoff.
-        let addr_key: Option<String> = match tokio::time::timeout(std::time::Duration::from_secs(2), tokio::net::lookup_host(&target)).await {
-            Ok(Ok(addrs)) => {
-                let mut resolved: Vec<_> = addrs.collect();
-                resolved.sort();
-
-                // Check if any resolved IP:port is already connected
-                for addr in &resolved {
-                    let ak = addr.to_string();
-                    if let Some(existing_uri) = self.peer_addrs.get(&ak) {
-                        return Err(format!("peer {} already connected as {} (resolves to same address {})", uri, existing_uri, ak));
-                    }
-                }
-                resolved.first().map(|a| a.to_string())
+    pub(crate) async fn register_peer(&mut self, peer: PendingPeer, resolved: Vec<SocketAddr>) -> Result<(), String> {
+        let PendingPeer {
+            uri, url, options, host, port, target, use_tls, use_ws,
+        } = peer;
+        #[cfg(feature = "quic")]
+        let use_quic = url.scheme() == "quic";
+        self.check_new_peer(&uri)?;
+        for addr in &resolved {
+            if let Some(existing_uri) = self.peer_addrs.get(addr) {
+                return Err(format!("peer {} already connected as {} (resolves to same address {})", uri, existing_uri, addr));
             }
-            Ok(Err(e)) => {
-                tracing::warn!("DNS lookup failed for {} ({}), skipping duplicate check — will retry in reconnect loop", target, e);
-                None
-            }
-            Err(_) => {
-                tracing::warn!("DNS lookup timed out for {}, retrying in reconnect loop", target);
-                None
-            }
-        };
-
-        let options = parse_link_options(&url)?;
+        }
         let core = self.core()?;
         let active = self.active.clone();
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
-        let uri_str = uri.to_string();
+        let uri_str = uri.clone();
         let retry_notify = self.retry_notify.clone();
 
         // tls/wss use a TLS connector; quic needs the raw rustls client config.
@@ -915,7 +946,7 @@ impl Links {
 
         let peer_errors = self.peer_errors.clone();
         // Initialize error entry for this peer
-        peer_errors.lock().await.insert(uri.to_string(), None);
+        peer_errors.lock().await.insert(uri.clone(), None);
 
         let handle = tokio::spawn(async move {
             let mut backoff: u32 = 0;
@@ -1007,10 +1038,10 @@ impl Links {
             }
         });
 
-        self.peers.insert(uri.to_string(), PeerEntry { cancel, handle });
-        if let Some(ak) = addr_key {
-            self.peer_addrs.insert(ak, uri.to_string());
+        if let Some(addr) = resolved.first() {
+            self.peer_addrs.insert(*addr, uri.clone());
         }
+        self.peers.insert(uri, PeerEntry { cancel, handle });
         Ok(())
     }
 

@@ -1118,7 +1118,6 @@ pub(crate) async fn dispatch_actions(
     actions: Vec<RouterAction>,
     peers: &Arc<tokio::sync::Mutex<Peers>>,
     delivery_queue: &Arc<crate::traffic::DeliveryQueue>,
-    traffic_tx: &mpsc::Sender<TrafficPacket>,
     path_notify_cb: &Option<Arc<dyn Fn(PublicKey) + Send + Sync>>,
 ) {
     let mut traffic_batch: Vec<(PeerId, TrafficPacket)> = Vec::new();
@@ -1126,11 +1125,7 @@ pub(crate) async fn dispatch_actions(
 
     for action in actions {
         match action {
-            RouterAction::DeliverTraffic { traffic } => {
-                if let Some(pkt) = delivery_queue.deliver(traffic) {
-                    let _ = traffic_tx.send(pkt).await;
-                }
-            }
+            RouterAction::DeliverTraffic { traffic } => delivery_queue.deliver(traffic),
             RouterAction::SendTraffic { peer_id, traffic } => {
                 traffic_batch.push((peer_id, traffic));
             }

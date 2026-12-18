@@ -147,7 +147,7 @@ struct Args {
     #[arg(long)]
     udp_max_ws_binary: Option<usize>,
 
-    /// Max seconds to wait for UDP mux reply per SOCKS UDP datagram (0 = unlimited).
+    /// UDP reply timeout and non-DNS association idle timeout in seconds (0 uses the default).
     #[arg(long, default_value_t = DEFAULT_UDP_MUX_REPLY_TIMEOUT_SECS)]
     udp_mux_reply_timeout_secs: u64,
 
@@ -227,13 +227,13 @@ struct Args {
     #[arg(long, default_value_t = false)]
     tls_fragment: bool,
 
-    /// Parallel outer WSS sessions for TCP mux (1–4; round-robin). Works with REALITY as well.
+    /// Target outer WSS session count for TCP mux (1–4), including REALITY.
     #[arg(long, default_value_t = 1)]
     ws_parallel: u8,
 
-    /// Per-stream TCP mux receive window in MiB (1–4); default 1.
-    #[arg(long, default_value = "1")]
-    mux_window_mib: bibavpn::tcp_mux::MuxWindow,
+    /// Fix each TCP mux receive window at 1–4 MiB. Default starts at 2 MiB and can grow to 4.
+    #[arg(long)]
+    mux_window_mib: Option<bibavpn::tcp_mux::MuxWindow>,
 
     /// After N seconds without mux data, run an extra HTTPS decoy. Omit to use `--stealth-profile` (balanced/aggressive: 10s); `0` = off.
     #[arg(long)]
@@ -873,7 +873,7 @@ fn options_from_args(args: Args, matches: &clap::ArgMatches) -> anyhow::Result<L
         tcp_fooling,
         tls_fragment,
         ws_parallel,
-        mux_window_mib: args.mux_window_mib,
+        mux_window_mib: args.mux_window_mib.unwrap_or_default(),
         idle_decoy_secs,
         stealth_profile: stealth_for_merge,
         tls_stack,
@@ -1047,6 +1047,7 @@ mod mux_window_cli_tests {
                 options.mux_window_mib.bytes(),
                 value.parse::<u32>().unwrap() * 1048576
             );
+            assert_ne!(options.mux_window_mib, bibavpn::tcp_mux::MuxWindow::default());
         }
         for value in ["0", "5", "256", "-1", "1.5"] {
             assert!(Args::try_parse_from([
@@ -1063,13 +1064,9 @@ mod mux_window_cli_tests {
             .try_get_matches_from(["client", "--server", "127.0.0.1:8443", "--lab"])
             .unwrap();
         let args = Args::from_arg_matches(&matches).unwrap();
-        assert_eq!(
-            options_from_args(args, &matches)
-                .unwrap()
-                .mux_window_mib
-                .bytes(),
-            1048576
-        );
+        let window = options_from_args(args, &matches).unwrap().mux_window_mib;
+        assert_eq!(window, bibavpn::tcp_mux::MuxWindow::default());
+        assert_eq!(window.bytes(), 2 * 1024 * 1024);
     }
 }
 

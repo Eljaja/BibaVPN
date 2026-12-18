@@ -16,8 +16,9 @@ use bibavpn::local_client::{
 use bibavpn::log_ratelimit::LogEvery;
 use bibavpn::logging::{self, LogConfig, LogFormat};
 use bibavpn::protocol::{
-    classify_v3_first_channel, decode_v3_auth, encode_v3_open_err, encode_v3_open_ok,
-    is_v3_mux_open, V3FirstChannelKind, OPEN_FLAG_STATUS,
+    classify_v3_first_channel, decode_v3_auth, encode_v3_open_err, is_v3_mux_open,
+    negotiate_tcp_half_close, V3FirstChannelKind, OPEN_FLAG_STATUS, V3_CTRL_OPEN_OK,
+    V3_OPEN_OK_HALF_CLOSE,
 };
 use bibavpn::reality::{
     extract_sni, reality_client_auth_mac, server_handshake_reality_with_auth, RealityReplayCache, RealityServerConfig,
@@ -36,7 +37,7 @@ use bibavpn::stealth_v12::StealthProfile;
 use bibavpn::tls_util::{install_ring_crypto, server_config_from_pem, server_self_signed};
 use bibavpn::transport_capabilities::log_server_listen_caps;
 use bibavpn::udp_mux::UdpSocketPool;
-use bibavpn::ws_bridge::TunnelEnd;
+use bibavpn::ws_bridge::{TunnelEnd, WsBridgeStart};
 use bibavpn::ServerWsOutTiming;
 use bibavpn::{read_padded_frame_into, write_padded_frame_with_mode_state};
 use bytes::Bytes;
@@ -243,11 +244,11 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     mux_connect_timeout_secs: u64,
 
-    /// Per-stream TCP mux receive window in MiB (1–4); default 1.
-    #[arg(long, default_value = "1")]
-    mux_window_mib: bibavpn::tcp_mux::MuxWindow,
+    /// Fix each TCP mux receive window at 1–4 MiB. Default starts at 2 MiB and can grow to 4.
+    #[arg(long)]
+    mux_window_mib: Option<bibavpn::tcp_mux::MuxWindow>,
 
-    /// Reuse up to N UDP sockets on the UDP mux server (0 = bind per datagram).
+    /// Reuse up to N one-shot UDP sockets (0 disables reuse). Associations own their sockets.
     #[arg(long, default_value_t = 64)]
     udp_socket_pool_size: usize,
 
@@ -673,7 +674,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let handshake_timeout = Duration::from_secs(args.handshake_timeout_secs.max(1));
     let mux_connect_timeout = Duration::from_secs(args.mux_connect_timeout_secs.max(1));
-    let mux_window_mib = args.mux_window_mib;
+    let mux_window_mib = args.mux_window_mib.unwrap_or_default();
 
     let psk_present = args
         .psk
@@ -1012,9 +1013,11 @@ where
             host,
             port,
             mut ws,
-            supports_open_status,
+            flags,
         } => {
             info!(target: "bibavpn_server", host = %host, port, "OPEN");
+            let supports_open_status = flags & OPEN_FLAG_STATUS != 0;
+            let half_close = negotiate_tcp_half_close(flags);
             let mut pad_st = AdaptivePadState::default();
             // Bound the dial so a blackholed target cannot tie up the session
             // (and its concurrency permit) until the OS TCP timeout (~minutes).
@@ -1058,11 +1061,15 @@ where
             };
             let _ = remote.set_nodelay(true);
             if supports_open_status {
-                let inner = encode_v3_open_ok();
+                let inner: &[u8] = if half_close {
+                    &V3_OPEN_OK_HALF_CLOSE
+                } else {
+                    &[V3_CTRL_OPEN_OK]
+                };
                 let mut wire = Vec::new();
                 write_padded_frame_with_mode_state(
                     &mut wire,
-                    &inner,
+                    inner,
                     max_pad,
                     pad_mode,
                     Some(&mut pad_st),
@@ -1077,7 +1084,11 @@ where
             }
             bibavpn::ws_bridge::bridge_ws_tcp_padded(
                 ws,
-                Vec::<bibavpn::ws_bridge::WsBridgePrefetch>::new(),
+                if half_close {
+                    WsBridgeStart::HalfClose
+                } else {
+                    WsBridgeStart::Legacy(Vec::new())
+                },
                 remote,
                 Vec::new(),
                 max_pad,
@@ -1480,7 +1491,7 @@ where
     Tcp {
         host: String,
         port: u16,
-        supports_open_status: bool,
+        flags: u8,
         ws: WebSocketStream<S>,
     },
     UdpMux {
@@ -1557,7 +1568,7 @@ where
                         return Ok(FirstChannel::Tcp {
                             host,
                             port,
-                            supports_open_status: (flags & OPEN_FLAG_STATUS) != 0,
+                            flags,
                             ws,
                         });
                     }
@@ -1924,7 +1935,7 @@ mod first_channel_wait_tests {
             FirstChannel::Tcp {
                 ref host,
                 port: 443,
-                supports_open_status: true,
+                flags: OPEN_FLAG_STATUS,
                 ..
             } if host == "example.org"
         ));
@@ -2046,6 +2057,8 @@ mod mux_window_cli_tests {
     use super::*;
     #[test]
     fn mux_window_cli_validates_range() {
+        let defaults = Args::try_parse_from(["server", "--token", "strong-token"]).unwrap();
+        assert_eq!(defaults.mux_window_mib.unwrap_or_default().bytes(), 2 * 1024 * 1024);
         for value in ["1", "2", "3", "4"] {
             assert!(Args::try_parse_from([
                 "server",

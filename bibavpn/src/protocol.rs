@@ -11,6 +11,8 @@ pub const OPEN_OK_MAGIC: &[u8] = b"BIBA\x01OPOK\x00";
 pub const OPEN_ERR_MAGIC: &[u8] = b"BIBA\x01OPER\x00";
 const OPEN_EXT_V1: u8 = 1;
 pub const OPEN_FLAG_STATUS: u8 = 0x01;
+/// Dedicated TCP half-close requires an explicit OPEN_OK acknowledgement.
+pub const OPEN_FLAG_HALF_CLOSE: u8 = 0x02;
 
 /// Client → server: session token after WebSocket upgrade (auth outside URL path).
 pub const AUTH_MAGIC: &[u8] = b"BIBA\x01AUTH\x00";
@@ -28,6 +30,10 @@ pub const V3_CTRL_UDP_REQ: u8 = 0x05;
 pub const V3_CTRL_UDP_REP: u8 = 0x06;
 pub const V3_CTRL_OPEN_OK: u8 = 0x10;
 pub const V3_CTRL_OPEN_ERR: u8 = 0x11;
+pub const V3_OPEN_OK_HALF_CLOSE: [u8; 2] = [V3_CTRL_OPEN_OK, OPEN_FLAG_HALF_CLOSE];
+/// The complete AEAD plaintext, outside the padded frame format. Even a
+/// zero-length dummy has a five-byte frame header, so TCP bytes cannot match.
+pub const V3_TCP_FIN: [u8; 1] = [0x12];
 
 pub fn encode_auth(token: &str) -> anyhow::Result<Vec<u8>> {
     let t = token.as_bytes();
@@ -442,6 +448,12 @@ pub fn encode_v3_open_ok() -> Vec<u8> {
     vec![V3_CTRL_OPEN_OK]
 }
 
+/// Only acknowledge half-close to clients that also requested OPEN status.
+pub fn negotiate_tcp_half_close(flags: u8) -> bool {
+    let required = OPEN_FLAG_STATUS | OPEN_FLAG_HALF_CLOSE;
+    flags & required == required
+}
+
 pub fn is_v3_open_ok(data: &[u8]) -> bool {
     data == [V3_CTRL_OPEN_OK]
 }
@@ -656,6 +668,17 @@ mod v3_ctrl_tests {
     fn legacy_open_err_roundtrip() {
         let e = encode_open_err("refused").unwrap();
         assert_eq!(decode_open_err(&e).unwrap(), "refused");
+    }
+
+    #[test]
+    fn dedicated_fin_requires_both_open_flags() {
+        assert!(!negotiate_tcp_half_close(0));
+        assert!(!negotiate_tcp_half_close(OPEN_FLAG_STATUS));
+        assert!(!negotiate_tcp_half_close(OPEN_FLAG_HALF_CLOSE));
+        let flags = OPEN_FLAG_STATUS | OPEN_FLAG_HALF_CLOSE;
+        let open = encode_v3_open_with_flags("example.org", 443, flags).unwrap();
+        let (_, _, decoded) = decode_v3_open_with_flags(&open).unwrap();
+        assert!(negotiate_tcp_half_close(decoded));
     }
 
     #[test]

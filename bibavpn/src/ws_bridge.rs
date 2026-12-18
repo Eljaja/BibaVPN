@@ -3,7 +3,6 @@
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
-use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,12 +13,12 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::crypto_layer::SessionCrypto;
 use crate::frame::{AdaptivePadState, PadMode};
-use crate::protocol::{decode_open_err, decode_v3_open_err, is_open_ok, is_v3_open_ok};
+use crate::protocol::{decode_open_err, decode_v3_open_err, is_open_ok, is_v3_open_ok, V3_TCP_FIN};
 use crate::retry::{
     maybe_server_ack_and_rtt_mask, maybe_ws_send_jitter, ws_ping_period_duration,
     ServerWsOutTiming, WsSendJitter,
 };
-use crate::{read_padded_frame_borrow, read_padded_frame_into, write_padded_frame_with_mode_state};
+use crate::{read_padded_frame_borrow, write_padded_frame_with_mode_state};
 
 pub type SharedCrypto = Arc<SessionCrypto>;
 
@@ -30,6 +29,13 @@ pub enum WsBridgePrefetch {
     Ws(Message),
     /// Server→client payload already AEAD-opened and unpadded; write to TCP as-is.
     OpenedPayload(Vec<u8>),
+}
+
+/// Only an acknowledged OPEN switches the dedicated tunnel to directional EOF.
+#[derive(Debug)]
+pub enum WsBridgeStart {
+    Legacy(Vec<WsBridgePrefetch>),
+    HalfClose,
 }
 
 /// After client-side AEAD open + unpad: drop v3 `OPEN_OK`, fail on v3 `OPEN_ERR`.
@@ -61,7 +67,7 @@ pub enum TunnelEnd {
 #[allow(clippy::too_many_arguments)]
 pub async fn bridge_ws_tcp_padded<S>(
     ws: WebSocketStream<S>,
-    prefetched_ws_messages: Vec<WsBridgePrefetch>,
+    start: WsBridgeStart,
     tcp: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     tcp_uplink_prefix: Vec<u8>,
     max_pad: u8,
@@ -92,7 +98,12 @@ where
             .max(256);
 
     let (mut ws_sink, mut ws_rx) = ws.split();
-    let mut prefetched_ws_messages: VecDeque<WsBridgePrefetch> = prefetched_ws_messages.into();
+    let (half_close, prefetched) = match start {
+        WsBridgeStart::Legacy(messages) => (false, messages),
+        WsBridgeStart::HalfClose => (true, Vec::new()),
+    };
+    let mut prefetched_ws_messages = prefetched.into_iter();
+    let remote_fin = &tokio::sync::Notify::new();
 
     // One writer owns the WebSocket sink; producers use an async channel (no Mutex on send path).
     const WS_OUT_CAP: usize = 512;
@@ -150,8 +161,9 @@ where
 
     let crypto_up = crypto.clone();
     let up = async move {
+        let mut received_fin = false;
         loop {
-            let m = if let Some(item) = prefetched_ws_messages.pop_front() {
+            let m = if let Some(item) = prefetched_ws_messages.next() {
                 match item {
                     WsBridgePrefetch::OpenedPayload(payload) => {
                         if !payload.is_empty() {
@@ -174,11 +186,13 @@ where
             };
             match m {
                 Message::Binary(b) => {
-                    if is_open_ok(b.as_ref()) {
-                        continue;
-                    }
-                    if let Ok(err) = decode_open_err(b.as_ref()) {
-                        anyhow::bail!("remote OPEN failed: {err}");
+                    if !half_close {
+                        if is_open_ok(b.as_ref()) {
+                            continue;
+                        }
+                        if let Ok(err) = decode_open_err(b.as_ref()) {
+                            anyhow::bail!("remote OPEN failed: {err}");
+                        }
                     }
                     if b.len() > max_ws_binary.saturating_mul(4) {
                         anyhow::bail!(
@@ -186,31 +200,36 @@ where
                             max_ws_binary.saturating_mul(4)
                         );
                     }
-                    match (&crypto_up, end) {
-                        (Some(c), TunnelEnd::Client) => {
-                            let raw = c.open_server_to_client(b.as_ref()).context("v2 open s2c")?;
-                            let payload = read_padded_frame_into(raw).context("padded frame")?;
-                            if let Some(tcp_payload) = filter_client_downlink(&payload)? {
-                                if !tcp_payload.is_empty() {
-                                    tcp_write.write_all(tcp_payload).await?;
-                                }
-                            }
-                        }
-                        (Some(c), TunnelEnd::Server) => {
-                            let raw = c.open_client_to_server(b.as_ref()).context("v2 open c2s")?;
-                            let payload = read_padded_frame_into(raw).context("padded frame")?;
-                            if !payload.is_empty() {
-                                tcp_write.write_all(&payload).await?;
-                            }
-                        }
-                        (None, _) => {
-                            let payload =
-                                read_padded_frame_borrow(b.as_ref()).context("padded frame")?;
-                            if !payload.is_empty() {
-                                tcp_write.write_all(payload).await?;
-                            }
-                        }
+                    let decrypted;
+                    let raw = if let Some(c) = &crypto_up {
+                        decrypted = match end {
+                            TunnelEnd::Client => c.open_server_to_client(&b).context("v2 open s2c")?,
+                            TunnelEnd::Server => c.open_client_to_server(&b).context("v2 open c2s")?,
+                        };
+                        decrypted.as_slice()
+                    } else {
+                        b.as_ref()
+                    };
+                    if half_close && raw == V3_TCP_FIN {
+                        anyhow::ensure!(!received_fin, "duplicate dedicated TCP FIN");
+                        tcp_write.shutdown().await.context("forward TCP FIN")?;
+                        received_fin = true;
+                        remote_fin.notify_one();
+                        continue;
                     }
+                    let payload = read_padded_frame_borrow(raw).context("padded frame")?;
+                    if payload.is_empty() {
+                        continue; // Padded dummy, including while half-closed.
+                    }
+                    anyhow::ensure!(!received_fin, "dedicated TCP data after FIN");
+                    if !half_close
+                        && crypto_up.is_some()
+                        && matches!(end, TunnelEnd::Client)
+                        && filter_client_downlink(payload)?.is_none()
+                    {
+                        continue;
+                    }
+                    tcp_write.write_all(payload).await?;
                 }
                 Message::Ping(p) => {
                     ws_out_up.send(Message::Pong(p)).await.context("ws pong")?;
@@ -285,6 +304,23 @@ where
                 off += take;
             }
         }
+        if half_close {
+            // Same FIFO as the data. A FIN is sealed directly, never padded,
+            // so even TCP payload equal to a control opcode remains opaque.
+            let fin = match (&crypto_dn, end) {
+                (Some(c), TunnelEnd::Client) => c.seal_client_to_server(&V3_TCP_FIN)?.into(),
+                (Some(c), TunnelEnd::Server) => c.seal_server_to_client(&V3_TCP_FIN)?.into(),
+                (None, _) => bytes::Bytes::from_static(&V3_TCP_FIN),
+            };
+            anyhow::ensure!(fin.len() <= max_ws_binary, "oversized dedicated TCP FIN");
+            ws_out_dn
+                .send(Message::Binary(fin))
+                .await
+                .context("queue dedicated TCP FIN")?;
+            // The reverse direction may stay active indefinitely. Keep reading
+            // WS controls and forwarding TCP until the peer sends its own FIN.
+            remote_fin.notified().await;
+        }
         Ok::<_, anyhow::Error>(())
     };
 
@@ -339,9 +375,8 @@ where
         }
     };
 
-    // Dedicated WSS has no directional FIN: TCP EOF closes the whole tunnel.
-    // Mux handles TCP half-close separately. Keep the writer and reader running
-    // during the close handshake so queued payload reaches TCP before teardown.
+    // With FIN negotiated, only the server initiates WS Close after both
+    // directions end. Legacy peers still close the entire tunnel on TCP EOF.
     const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
     tokio::pin!(writer, up, down, dummy);
     tokio::select! {
@@ -354,6 +389,16 @@ where
         }
         result = &mut down => {
             result?;
+            if half_close && matches!(end, TunnelEnd::Client) {
+                let reply = async {
+                    up.await?;
+                    let _ = peer_closed_tx.send(());
+                    Ok::<_, anyhow::Error>(())
+                };
+                return timeout(CLOSE_TIMEOUT, async {
+                    tokio::try_join!(writer, reply).map(|_| ())
+                }).await.context("WS close handshake timed out")?;
+            }
             let close = async {
                 ws_out_tx.send(Message::Close(None)).await.context("queue WS close")
             };
@@ -394,7 +439,7 @@ mod tests {
         let peer = WebSocketStream::from_raw_socket(b, peer_role, None).await;
         let task = tokio::spawn(bridge_ws_tcp_padded(
             ws,
-            Vec::new(),
+            WsBridgeStart::Legacy(Vec::new()),
             tcp,
             Vec::new(),
             0,
@@ -412,6 +457,68 @@ mod tests {
             ServerWsOutTiming::default(),
         ));
         (local, peer, task)
+    }
+
+    #[tokio::test]
+    async fn encrypted_half_close_preserves_delayed_reply_in_both_directions() {
+        for client_first in [true, false] {
+            let (a, b) = tokio::io::duplex(1024);
+            let client_ws = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+            let server_ws = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            let start = |ws, end| {
+                let (app, tcp) = tokio::io::duplex(128 * 1024);
+                let crypto = SessionCrypto::new("test", "test.org", &[1; 32], &[2; 32], 8);
+                let task = tokio::spawn(bridge_ws_tcp_padded(
+                    ws,
+                    WsBridgeStart::HalfClose,
+                    tcp,
+                    Vec::new(),
+                    16,
+                    8,
+                    Some(Arc::new(crypto)),
+                    2048,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    end,
+                    PadMode::Random,
+                    1,
+                    ServerWsOutTiming::default(),
+                ));
+                (app, task)
+            };
+            let (client, client_task) = start(client_ws, TunnelEnd::Client);
+            let (server, server_task) = start(server_ws, TunnelEnd::Server);
+            let (mut first, mut second) = if client_first {
+                (client, server)
+            } else {
+                (server, client)
+            };
+            timeout(Duration::from_secs(5), async {
+                // Control-shaped TCP payloads must be delivered literally. Wait
+                // for EOF before writing any reply to exercise both half-closes.
+                let request = if client_first { V3_TCP_FIN } else { [0x10] };
+                first.write_all(&request).await.unwrap();
+                first.shutdown().await.unwrap();
+                let mut received = Vec::new();
+                second.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, request);
+                // Allow a dummy and a ping to cross the half-closed tunnel.
+                sleep(Duration::from_millis(1100)).await;
+                let reply = vec![0x5a; 64 * 1024];
+                second.write_all(&reply).await.unwrap();
+                second.shutdown().await.unwrap();
+                received.clear();
+                first.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, reply);
+                client_task.await.unwrap().unwrap();
+                server_task.await.unwrap().unwrap();
+            })
+            .await
+            .expect("half-closed TCP or WebSocket did not finish");
+        }
     }
 
     #[tokio::test]

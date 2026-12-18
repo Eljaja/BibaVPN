@@ -119,25 +119,50 @@ After HELLO/ACK, the client sends **AUTH** and channel setup using these
 
 These replace legacy ASCII `BIBA\x01…` **control** magics for the live protocol.
 
+### Dedicated TCP half-close
+
+The v3 client requests status and directional EOF together in OPEN (flags `0x03`).
+Only a server that received both flags may acknowledge with `[0x10, 0x02]`.
+With that acknowledgement, each endpoint sends one sealed binary record on
+local TCP EOF. Its entire plaintext after decoy removal is `[0x12]`, outside
+the padded data format. The receiver shuts down only its TCP write half and
+continues forwarding the opposite direction. After both FINs the server
+initiates WebSocket Close. A legacy `[0x10]` acknowledgement retains full
+close on EOF. This negotiation also applies to dedicated overflow tunnels.
+
 ### TCP mux connection confirmation
 
 Mux records carry a big-endian `u32` stream ID, one flags byte, a big-endian
 `u32` payload length and the payload. On stream zero, a `WIN` carrying
 `BFC1 | kind:u8 | receive_window:u32be` negotiates per-stream flow control.
-The client sends kind 1. Servers supporting TCP confirmation send kind 3
-first, followed by kind 2 for clients that only understand flow control.
+The client sends kind 1. Growth-capable servers first send kind 4 (fixed
+server window) or 5 (adaptive server window). Both imply TCP confirmation.
+The server then sends kind 3 for confirmation-only clients and kind 2 for
+credit-only clients. The first recognized reply determines the session mode.
 
-After kind 3, a proxy client sends `OPEN | CREDIT | CONFIRM` (`0x61`).
+After kind 3, 4 or 5, a proxy client sends `OPEN | CREDIT | CONFIRM` (`0x61`).
 The server replies on that stream with an empty `CONFIRM` (`0x40`) after
 TCP connect succeeds, ahead of any destination bytes. A failed connect
 returns `RST`. The client waits up to 15 seconds for negotiation and
 confirmation before failing the stream. It sends the HTTP CONNECT or SOCKS5
 success reply before forwarding buffered bytes in either direction.
 
-Without kind 3, the regular v3 client can use a dedicated TCP OPEN with
+Without confirmation support, the regular v3 client can use a dedicated TCP OPEN with
 `OPEN_FLAG_STATUS` before sending any mux OPEN for that request. REALITY
 requires a server with mux confirmation. Older clients can still send plain
 or credit-only OPEN records to a new server.
+
+For admission the client reserves the larger of the two advertised windows
+from a 64 MiB session budget before OPEN. A regular v3 client can switch to
+a dedicated tunnel if no session has capacity. It never replays an OPEN
+that might already have reached the destination.
+
+After kind 4 or 5, a client that observes 2 MiB of progress within 500 ms
+can reserve additional credit and send a stream `GROW` record (flag `0x80`,
+one-byte mask). Bit `0x01` grants a client receive window of 4 MiB. Bit
+`0x02` requests a server receive window of 4 MiB and requires kind 5.
+Only the server's `GROW` response with mask `0x02` grants the latter.
+Each direction grows at most once from 2 MiB. Explicit windows stay fixed.
 
 ### UDP inner records (inside AEAD, after UDP_MUX is open)
 
@@ -147,6 +172,15 @@ or credit-only OPEN records to a new server.
 | `0x06` | UDP_REP — same layout; `xid` correlates reply to request |
 
 **ATYP** encoding matches the SOCKS helpers in `protocol.rs` (`encode_atyp_host_port` / `decode_atyp_host_port`).
+
+UDP port 53 uses one request ID per datagram. For other ports, updated
+clients reserve the high 32 bits `0x42494241` of `xid` and use the low
+32 bits as an association ID scoped to the UDP WebSocket. A server keeps
+one socket per association and destination, so multiple replies can use
+the same ID. A tagged empty request to `0.0.0.0:0` closes the association.
+Idle expiry and session shutdown also reclaim sockets. Older servers echo
+the opaque ID once per request. Clients discard the legacy empty timeout
+reply from `0.0.0.0:0`.
 
 ### UDP mux WebSocket
 
@@ -274,8 +308,9 @@ Flags include stream open, data, close, RST, and window update (flow control). S
 Top to bottom: **from the app to bytes inside one tunnel frame**. The hop from the app to `bibavpn-client` is **not** BibaVPN-encrypted — plain SOCKS5/CONNECT.
 
 **Default TCP (multiplexed):** **one to four** **TLS + WSS** sessions per client
-process (round-robin assignment of new streams when `--ws-parallel` is 2–4); many
-SOCKS connections become **mux streams** on those sockets. The same **1..=4** count
+process. New streams prefer available sessions with the lowest load and rotate
+on ties. Multiple SOCKS connections become **mux streams** on those sockets.
+The same **1..=4** count
 applies in **REALITY** mode: each session runs REALITY (X25519 + mandatory client
 **AUTH** MAC) then the mux phase (plaintext `MUX_OPEN` on the REALITY path — see
 `local_client` / `reality` modules).
@@ -468,7 +503,8 @@ These options shape TLS/WebSocket timing and framing; they apply on top of the t
   defaults when explicit CLI values are unset (see `stealth_v12`)
 - `--fingerprint` / TLS profile — resolved with `tls_profile` and invite in a
   fixed order (`client_policy`); final default client label is **Chrome 132+**
-- `--ws-parallel` **1..=4** — parallel outer WSS + mux stream round-robin (including **REALITY**: one REALITY+`MUX_OPEN` stack per outer session)
+- `--ws-parallel` **1..=4** — target outer WSS session count, including REALITY. Surviving sessions remain available while missing sessions reconnect.
+- `--mux-window-mib` fixes the local per-stream receive window at 1–4 MiB. Omit it for an initial 2 MiB with negotiated growth up to 4 MiB.
 - `--dummy-interval-secs` — idle empty padded frames (`0` = off)
 - `--decoy-gets`, `--decoy-gets-interval-secs`, `--decoy-gets-paths` — client-only decoy HTTPS fetches
 - `--idle-decoy-secs` — when the mux is idle longer than this threshold, run short
