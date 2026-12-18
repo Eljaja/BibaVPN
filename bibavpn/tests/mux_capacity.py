@@ -131,6 +131,12 @@ def main():
     parser.add_argument("binaries", type=Path)
     args = parser.parse_args()
     binaries = args.binaries.resolve()
+    # One 64 MiB session fits 32 small streams at the initial 2 MiB window.
+    check_capacity(binaries, [], 32)
+    check_capacity(binaries, ["--mux-window-mib", "1"], 64)
+
+
+def check_capacity(binaries, window_args, capacity):
     with tempfile.TemporaryDirectory(prefix="biba-capacity-test-") as temporary:
         logs = Path(temporary)
         with contextlib.ExitStack() as stack:
@@ -145,6 +151,7 @@ def main():
                 str(binaries / "bibavpn-server"), "--listen", f"127.0.0.1:{server_port}",
                 "--self-signed-san", "localhost", "--token", token, "--psk", psk,
                 "--max-concurrent-sessions", "4",
+                *window_args,
                 "--metrics-listen", f"127.0.0.1:{metrics_port}",
             ], logs / "server.log"))
             ready(server_port, server)
@@ -153,6 +160,7 @@ def main():
                 "--sni", "localhost", "--insecure", "--token", token, "--psk", psk,
                 "--socks5", f"127.0.0.1:{socks_port}",
                 "--http-proxy", f"127.0.0.1:{http_port}", "--ws-parallel", "1",
+                *window_args,
             ], logs / "client.log"))
             ready(socks_port, client)
             # libc resolves this abbreviated IPv4 locally; the proxy sees a domain,
@@ -170,7 +178,7 @@ def main():
             # Bypass environment proxies: this test only talks to local processes.
             metrics_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-            def sessions_return_to_mux_only():
+            def expect_sessions(expected):
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
                     with metrics_http.open(f"http://127.0.0.1:{metrics_port}/metrics", timeout=1) as response:
@@ -178,10 +186,10 @@ def main():
                     active = int(re.search(r"^bibavpn_active_sessions (\d+)$", metrics, re.M)[1])
                     busy = int(re.search(r"^bibavpn_sessions_rejected_busy_total (\d+)$", metrics, re.M)[1])
                     assert busy == 0, "closed fallback sessions exhausted the server limit"
-                    if active == 1:
+                    if active == expected:
                         return
                     time.sleep(0.05)
-                raise AssertionError(f"closed fallback retained server sessions: {active}")
+                raise AssertionError(f"expected {expected} active sessions, got {active}")
 
             def connect_socks():
                 sock = stack.enter_context(socket.create_connection(("127.0.0.1", socks_port), 5))
@@ -193,14 +201,15 @@ def main():
                 return sock
 
             held = []
-            for index in range(64):
+            for index in range(capacity):
                 sock = connect_socks()
                 sock.sendall(b"held")
                 assert receive(sock, 4) == b"held", f"stream {index + 1}"
                 held.append(sock)
             client_log = re.sub(r"\x1b\[[0-9;]*m", "", (logs / "client.log").read_text())
             assert "credit_negotiated=true" in client_log, client_log[-2000:]
-            print("64 mux streams held open", flush=True)
+            expect_sessions(1)
+            print(f"{capacity} mux streams held open", flush=True)
             # More requests than the server limit, with mux kept full throughout.
             for kind in ("HTTP CONNECT", "SOCKS") * 4:
                 if kind == "SOCKS":
@@ -214,16 +223,17 @@ def main():
                     assert b"200" in header.split(b"\r\n")[0]
                 sock.sendall(b"overflow")
                 assert receive(sock, 8) == b"overflow", kind
+                expect_sessions(2)
                 sock.close()
-                sessions_return_to_mux_only()
+                expect_sessions(1)
                 print(f"{kind} overflow request succeeded", flush=True)
             check_forward(http_port, [(target, first)])
-            sessions_return_to_mux_only()
+            expect_sessions(1)
             print("HTTP forward overflow request reached the origin", flush=True)
             for sock in held:
                 sock.sendall(b"still alive")
                 assert receive(sock, 11) == b"still alive"
-            print("Original 64 streams remain usable", flush=True)
+            print(f"Original {capacity} streams remain usable", flush=True)
 
 
 if __name__ == "__main__":
