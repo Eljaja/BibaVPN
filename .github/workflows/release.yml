@@ -101,7 +101,7 @@ jobs:
           tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           version="${tag#v}"
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
-          linux_archive="$(find dist -maxdepth 1 -name '*.AppImage.tar.gz' -print -quit)"
+          linux_archive="$(find dist -maxdepth 1 -name '*.AppImage' -print -quit)"
           mac_archive="$(find dist -maxdepth 1 -name '*.app.tar.gz' -print -quit)"
           windows_archive="$(find dist -maxdepth 1 -name '*.nsis.zip' -print -quit)"
           test -n "$linux_archive" && test -f "${linux_archive}.sig"
@@ -139,7 +139,6 @@ jobs:
             dist/BibaVPN-windows-x64.nsis.zip.sig
             dist/*.deb
             dist/*.AppImage
-            dist/*.AppImage.tar.gz
-            dist/*.AppImage.tar.gz.sig
+            dist/*.AppImage.sig
             dist/BibaVPN-android-debug.apk
             dist/latest.json
