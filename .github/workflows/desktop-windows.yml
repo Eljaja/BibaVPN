@@ -11,6 +11,10 @@ on:
     secrets:
       BIBA_BYPASS_DOMAINS_URL:
         required: false
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
 
   push:
     branches: [main, master]
@@ -37,6 +41,8 @@ jobs:
     timeout-minutes: 60
     env:
       BIBA_BYPASS_DOMAINS_URL: ${{ secrets.BIBA_BYPASS_DOMAINS_URL }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
 
@@ -62,16 +68,25 @@ jobs:
           BIBA_BYPASS_DOMAINS_REQUIRED: ${{ github.event_name == 'workflow_call' && '1' || '0' }}
         run: bash .github/scripts/ci-fetch-bypass-domains.sh
 
-      - name: Build bibavpn-desktop (release)
-        run: cargo build -p bibavpn-desktop --release
+      - name: Build bundles (NSIS + updater)
+        working-directory: apps/bibavpn-desktop
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
 
-      - name: Pack ZIP
+      - name: Pack updater artifacts
         shell: pwsh
-        run: Compress-Archive -Path target/release/bibavpn-desktop.exe -DestinationPath BibaVPN-windows-x64.zip -Force
+        run: |
+          Compress-Archive -Path target/release/bibavpn-desktop.exe -DestinationPath BibaVPN-windows-x64.zip -Force
+          $archive = Get-ChildItem target/release/bundle/nsis/*.nsis.zip | Select-Object -First 1
+          $signature = Get-ChildItem target/release/bundle/nsis/*.nsis.zip.sig | Select-Object -First 1
+          Copy-Item $archive.FullName BibaVPN-windows-x64.nsis.zip
+          Copy-Item $signature.FullName BibaVPN-windows-x64.nsis.zip.sig
 
-      - name: Upload ZIP
+      - name: Upload bundles
         uses: actions/upload-artifact@v4
         with:
           name: BibaVPN-windows-x64
-          path: BibaVPN-windows-x64.zip
+          path: |
+            BibaVPN-windows-x64.zip
+            BibaVPN-windows-x64.nsis.zip
+            BibaVPN-windows-x64.nsis.zip.sig
           if-no-files-found: error

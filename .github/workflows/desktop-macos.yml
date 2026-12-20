@@ -11,6 +11,10 @@ on:
     secrets:
       BIBA_BYPASS_DOMAINS_URL:
         required: false
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
 
   push:
     branches: [main, master]
@@ -37,6 +41,8 @@ jobs:
     timeout-minutes: 60
     env:
       BIBA_BYPASS_DOMAINS_URL: ${{ secrets.BIBA_BYPASS_DOMAINS_URL }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
 
@@ -77,11 +83,15 @@ jobs:
         run: |
           set -euo pipefail
           cp target/release/bundle/dmg/*.dmg BibaVPN-macos-aarch64.dmg
-          ls -la BibaVPN-macos-aarch64.dmg
+          cp target/release/bundle/macos/*.app.tar.gz BibaVPN-macos-aarch64.app.tar.gz
+          cp target/release/bundle/macos/*.app.tar.gz.sig BibaVPN-macos-aarch64.app.tar.gz.sig
 
-      - name: Upload DMG
+      - name: Upload bundles
         uses: actions/upload-artifact@v4
         with:
           name: BibaVPN-macos-aarch64-dmg
-          path: BibaVPN-macos-aarch64.dmg
+          path: |
+            BibaVPN-macos-aarch64.dmg
+            BibaVPN-macos-aarch64.app.tar.gz
+            BibaVPN-macos-aarch64.app.tar.gz.sig
           if-no-files-found: error
