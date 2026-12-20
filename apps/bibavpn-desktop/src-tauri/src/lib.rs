@@ -2558,6 +2558,13 @@ pub fn run() -> anyhow::Result<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         builder = builder
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .plugin(tauri_plugin_process::init());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder
             .on_window_event(|window, event| {
                 if window.label() == "main" {
                     if let WindowEvent::CloseRequested { api, .. } = event {

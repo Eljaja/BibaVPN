@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../ThemeContext.jsx";
 import { Btn, Field, CheckRow, ScreenHeader } from "../ui/primitives.jsx";
@@ -82,6 +82,66 @@ export function SettingsScreen({
     () => /Android/i.test(typeof navigator !== "undefined" ? navigator.userAgent : ""),
     [],
   );
+  const isMobile = useMemo(
+    () => /Android|iPhone|iPad/i.test(typeof navigator !== "undefined" ? navigator.userAgent : ""),
+    [],
+  );
+  const [updateState, setUpdateState] = useState({ kind: "idle", progress: 0, version: "", message: "" });
+
+  async function handleUpdate() {
+    if (isMobile || updateState.kind === "checking" || updateState.kind === "downloading") return;
+    if (!(await onPersist())) {
+      setUpdateState({ kind: "error", progress: 0, version: "", message: t("update_save_failed") });
+      return;
+    }
+    setUpdateState({ kind: "checking", progress: 0, version: "", message: "" });
+    try {
+      const { check } = await import("@tauri-apps/plugin-updater");
+      const update = await check();
+      if (!update) {
+        setUpdateState({ kind: "current", progress: 0, version: "", message: "" });
+        return;
+      }
+      setUpdateState({ kind: "downloading", progress: 0, version: update.version, message: "" });
+      let downloaded = 0;
+      let contentLength = 0;
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          contentLength = event.data.contentLength || 0;
+          downloaded = 0;
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          setUpdateState((current) => ({
+            ...current,
+            progress: contentLength > 0 ? Math.min(100, Math.round((downloaded / contentLength) * 100)) : 0,
+          }));
+        }
+      });
+      setUpdateState({ kind: "ready", progress: 100, version: update.version, message: "" });
+      const { relaunch } = await import("@tauri-apps/plugin-process");
+      await relaunch();
+    } catch (error) {
+      console.error(error);
+      setUpdateState({
+        kind: "error",
+        progress: 0,
+        version: "",
+        message: String(error).replace(/^Error:\s*/, ""),
+      });
+    }
+  }
+
+  function updateStatus() {
+    if (isMobile) return t("update_mobile_hint");
+    if (updateState.kind === "checking") return t("update_checking");
+    if (updateState.kind === "downloading") {
+      return t("update_downloading", { version: updateState.version, progress: String(updateState.progress) });
+    }
+    if (updateState.kind === "current") return t("update_current");
+    if (updateState.kind === "ready") return t("update_ready", { version: updateState.version });
+    if (updateState.kind === "error") return t("update_failed", { error: updateState.message });
+    return t("update_hint");
+  }
 
   // Миграция нужна только при изменении полей split-tunnel (а не на каждый ввод
   // в любом поле): иначе Android пересчитывает пакеты пресетов при каждом символе.
@@ -330,6 +390,20 @@ export function SettingsScreen({
               {t("btn_refresh_control_plane")}
             </Btn>
           ) : null}
+        </SettingsSection>
+
+        <SettingsSection theme={theme} title={t("settings_group_updates")}>
+          <Btn
+            kind="secondary"
+            block
+            onClick={() => void handleUpdate()}
+            disabled={isMobile || updateState.kind === "checking" || updateState.kind === "downloading"}
+          >
+            {updateState.kind === "checking" ? t("update_checking") : t("btn_check_updates")}
+          </Btn>
+          <p role="status" style={{ color: theme.textDim, fontSize: 13, margin: 0 }}>
+            {updateStatus()}
+          </p>
         </SettingsSection>
 
         <SettingsSection theme={theme} title={t("settings_group_endpoint")}>

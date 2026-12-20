@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+
+- Добавлена кнопка обновления в настройках desktop-приложения. Она проверяет GitHub Releases, скачивает подписанный updater-артефакт и перезапускает BibaVPN после установки.
+- Сборка релизов desktop-приложения теперь готовит артефакты Tauri updater для Linux, Windows и macOS.
+
 - The headless client can periodically measure authenticated mesh routes and promote a faster peer with the existing safe swap and drain logic. Enable it with `--auto-peer-swap-interval-secs`, which remains off by default.
 
 - Mesh delivery now uses one bounded queue so a cancelled read cannot steal a packet. Each node pair can buffer about 6 MiB within the existing 8 MiB total per queue. Yggstack reserves 2 MiB per TCP direction, or 32 MiB for eight listening sockets.

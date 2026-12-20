@@ -11,6 +11,10 @@ on:
     secrets:
       BIBA_BYPASS_DOMAINS_URL:
         required: false
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
 
   push:
     branches: [main, master]
@@ -38,6 +42,8 @@ jobs:
     timeout-minutes: 60
     env:
       BIBA_BYPASS_DOMAINS_URL: ${{ secrets.BIBA_BYPASS_DOMAINS_URL }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
 
@@ -107,6 +113,8 @@ jobs:
           mkdir -p dist
           cp target/release/bundle/deb/*.deb dist/
           cp target/release/bundle/appimage/*.AppImage dist/
+          cp target/release/bundle/appimage/*.AppImage.tar.gz dist/
+          cp target/release/bundle/appimage/*.AppImage.tar.gz.sig dist/
           ls -la dist
 
       - name: Upload bundles

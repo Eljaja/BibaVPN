@@ -94,6 +94,36 @@ jobs:
             mv "$apk" "$target"
           fi
 
+      - name: Generate updater manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          linux_archive="$(find dist -maxdepth 1 -name '*.AppImage.tar.gz' -print -quit)"
+          mac_archive="$(find dist -maxdepth 1 -name '*.app.tar.gz' -print -quit)"
+          windows_archive="$(find dist -maxdepth 1 -name '*.nsis.zip' -print -quit)"
+          test -n "$linux_archive" && test -f "${linux_archive}.sig"
+          test -n "$mac_archive" && test -f "${mac_archive}.sig"
+          test -n "$windows_archive" && test -f "${windows_archive}.sig"
+          jq -n \
+            --arg version "$version" \
+            --arg notes "BibaVPN ${version}" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg linux_url "$base/$(basename "$linux_archive")" \
+            --arg linux_sig "$(cat "${linux_archive}.sig")" \
+            --arg mac_url "$base/$(basename "$mac_archive")" \
+            --arg mac_sig "$(cat "${mac_archive}.sig")" \
+            --arg windows_url "$base/$(basename "$windows_archive")" \
+            --arg windows_sig "$(cat "${windows_archive}.sig")" \
+            '{version: $version, notes: $notes, pub_date: $pub_date, platforms: {
+              "linux-x86_64": {url: $linux_url, signature: $linux_sig},
+              "darwin-aarch64": {url: $mac_url, signature: $mac_sig},
+              "windows-x86_64": {url: $windows_url, signature: $windows_sig}
+            }}' > dist/latest.json
+          cat dist/latest.json
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -102,7 +132,14 @@ jobs:
           generate_release_notes: true
           files: |
             dist/BibaVPN-macos-aarch64.dmg
+            dist/BibaVPN-macos-aarch64.app.tar.gz
+            dist/BibaVPN-macos-aarch64.app.tar.gz.sig
             dist/BibaVPN-windows-x64.zip
+            dist/BibaVPN-windows-x64.nsis.zip
+            dist/BibaVPN-windows-x64.nsis.zip.sig
             dist/*.deb
             dist/*.AppImage
+            dist/*.AppImage.tar.gz
+            dist/*.AppImage.tar.gz.sig
             dist/BibaVPN-android-debug.apk
+            dist/latest.json
