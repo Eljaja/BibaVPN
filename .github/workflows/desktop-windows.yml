@@ -76,10 +76,10 @@ jobs:
         shell: pwsh
         run: |
           Compress-Archive -Path target/release/bibavpn-desktop.exe -DestinationPath BibaVPN-windows-x64.zip -Force
-          $archive = Get-ChildItem target/release/bundle/nsis/*.nsis.zip | Select-Object -First 1
-          $signature = Get-ChildItem target/release/bundle/nsis/*.nsis.zip.sig | Select-Object -First 1
-          Copy-Item $archive.FullName BibaVPN-windows-x64.nsis.zip
-          Copy-Item $signature.FullName BibaVPN-windows-x64.nsis.zip.sig
+          $archive = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          $signature = Get-ChildItem target/release/bundle/nsis/*-setup.exe.sig | Select-Object -First 1
+          Copy-Item $archive.FullName BibaVPN-windows-x64.nsis.exe
+          Copy-Item $signature.FullName BibaVPN-windows-x64.nsis.exe.sig
 
       - name: Upload bundles
         uses: actions/upload-artifact@v4
@@ -87,6 +87,6 @@ jobs:
           name: BibaVPN-windows-x64
           path: |
             BibaVPN-windows-x64.zip
-            BibaVPN-windows-x64.nsis.zip
-            BibaVPN-windows-x64.nsis.zip.sig
+            BibaVPN-windows-x64.nsis.exe
+            BibaVPN-windows-x64.nsis.exe.sig
           if-no-files-found: error

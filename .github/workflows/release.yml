@@ -103,7 +103,7 @@ jobs:
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
           linux_archive="$(find dist -maxdepth 1 -name '*.AppImage' -print -quit)"
           mac_archive="$(find dist -maxdepth 1 -name '*.app.tar.gz' -print -quit)"
-          windows_archive="$(find dist -maxdepth 1 -name '*.nsis.zip' -print -quit)"
+          windows_archive="$(find dist -maxdepth 1 -name '*.nsis.exe' -print -quit)"
           test -n "$linux_archive" && test -f "${linux_archive}.sig"
           test -n "$mac_archive" && test -f "${mac_archive}.sig"
           test -n "$windows_archive" && test -f "${windows_archive}.sig"
@@ -135,8 +135,8 @@ jobs:
             dist/BibaVPN-macos-aarch64.app.tar.gz
             dist/BibaVPN-macos-aarch64.app.tar.gz.sig
             dist/BibaVPN-windows-x64.zip
-            dist/BibaVPN-windows-x64.nsis.zip
-            dist/BibaVPN-windows-x64.nsis.zip.sig
+            dist/BibaVPN-windows-x64.nsis.exe
+            dist/BibaVPN-windows-x64.nsis.exe.sig
             dist/*.deb
             dist/*.AppImage
             dist/*.AppImage.sig
