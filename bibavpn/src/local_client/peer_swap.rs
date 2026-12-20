@@ -117,7 +117,7 @@ impl Drop for Registration {
     }
 }
 
-pub(crate) async fn swap_active_mesh_peer(endpoint: &str) -> anyhow::Result<MeshPeerSwapResult> {
+pub async fn swap_active_mesh_peer(endpoint: &str) -> anyhow::Result<MeshPeerSwapResult> {
     let endpoint = crate::yb_mesh::parse_endpoint(endpoint)?;
     let active = ACTIVE.lock().ok().and_then(|active| active.upgrade())
         .context("no active mesh VPN session")?;

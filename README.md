@@ -79,6 +79,8 @@ The client retries a failed measurement of the current route once. If both attem
 
 On startup, the saved peer gets six seconds to connect, then the regular pool gets up to twelve seconds. Set `BIBA_YB_MESH_PEERS` on the client to supply a comma-separated list of TCP or TLS peer URLs.
 
+For a headless Docker client, enable the same authenticated peer scan periodically with `--auto-peer-swap-interval-secs 1800`. The value is seconds and is clamped to at least 60 seconds. A scan keeps the current route when candidates fail or do not beat it by the existing 15% threshold. The tested session is promoted and old connections drain for up to fifteen seconds. The option is disabled by default.
+
 **Server maintenance**
 
 - Preserve the `yb-mesh-data` Docker volume. Replacing it changes the mesh address and invalidates existing mesh invitations.

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- The headless client can periodically measure authenticated mesh routes and promote a faster peer with the existing safe swap and drain logic. Enable it with `--auto-peer-swap-interval-secs`, which remains off by default.
 
 - Mesh delivery now uses one bounded queue so a cancelled read cannot steal a packet. Each node pair can buffer about 6 MiB within the existing 8 MiB total per queue. Yggstack reserves 2 MiB per TCP direction, or 32 MiB for eight listening sockets.
 - TCP mux accounts for the peer's window before opening a stream. Automatic windows start at 2 MiB and can grow to 4 MiB. Partial WSS pool failures trigger background replenishment.

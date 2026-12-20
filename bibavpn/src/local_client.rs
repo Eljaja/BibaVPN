@@ -116,7 +116,7 @@ mod proxy;
 pub(crate) use proxy::ConnectReply;
 use proxy::Proxy;
 mod peer_swap;
-pub(crate) use peer_swap::swap_active_mesh_peer;
+pub use peer_swap::swap_active_mesh_peer;
 
 /// Tracks per-session background tasks; abort on VPN shutdown so mux WSS/ping loops stop.
 #[derive(Clone)]

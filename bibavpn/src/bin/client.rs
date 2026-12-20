@@ -238,6 +238,10 @@ struct Args {
     /// After N seconds without mux data, run an extra HTTPS decoy. Omit to use `--stealth-profile` (balanced/aggressive: 10s); `0` = off.
     #[arg(long)]
     idle_decoy_secs: Option<u64>,
+    /// Automatically measure mesh routes and promote a faster peer periodically. 0 = off.
+    #[arg(long, default_value_t = 0)]
+    auto_peer_swap_interval_secs: u64,
+
 
     /// Outer WSS transport: `rustls` (default) or `boring` (BoringSSL, optional record splitting with `--tls-fragment`). Build: `--features boring-tls`.
     #[arg(long, default_value = "rustls")]
@@ -266,9 +270,38 @@ async fn main() -> anyhow::Result<()> {
     })?;
 
     install_ring_crypto();
+    let auto_peer_swap_interval_secs = args.auto_peer_swap_interval_secs;
     let opts = options_from_args(args, &matches)?;
+    let auto_peer_swap_endpoint = opts.yb_mesh_endpoint.clone();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut auto_swap_shutdown = shutdown_rx.clone();
+    let auto_swap = tokio::spawn(async move {
+        if auto_peer_swap_interval_secs == 0 {
+            return;
+        }
+        let Some(endpoint) = auto_peer_swap_endpoint else {
+            info!("automatic mesh peer swap disabled: no mesh endpoint");
+            return;
+        };
+        let interval = std::time::Duration::from_secs(auto_peer_swap_interval_secs.max(60));
+        info!(interval_secs = interval.as_secs(), "automatic mesh peer swap enabled");
+        loop {
+            if *auto_swap_shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = auto_swap_shutdown.changed() => continue,
+                _ = tokio::time::sleep(interval) => {
+                    match bibavpn::local_client::swap_active_mesh_peer(&endpoint).await {
+                        Ok(result) => info!(peer = %result.peer_uri, mbps = result.download_mbps, "automatic mesh peer swap completed"),
+                        Err(error) => tracing::warn!("automatic mesh peer scan retained current route: {error:#}"),
+                    }
+                }
+            }
+        }
+    });
     let server = tokio::spawn(async move {
         bibavpn::local_client::run_local_client(opts, shutdown_rx, None).await
     });
@@ -276,7 +309,9 @@ async fn main() -> anyhow::Result<()> {
     signal::ctrl_c().await?;
     info!("ctrl-c");
     let _ = shutdown_tx.send(true);
-    server.await??;
+    let server_result = server.await?;
+    let _ = auto_swap.await;
+    server_result?;
     Ok(())
 }
 
