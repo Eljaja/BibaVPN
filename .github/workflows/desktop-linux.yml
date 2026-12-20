@@ -113,8 +113,7 @@ jobs:
           mkdir -p dist
           cp target/release/bundle/deb/*.deb dist/
           cp target/release/bundle/appimage/*.AppImage dist/
-          cp target/release/bundle/appimage/*.AppImage.tar.gz dist/
-          cp target/release/bundle/appimage/*.AppImage.tar.gz.sig dist/
+          cp target/release/bundle/appimage/*.AppImage.sig dist/
           ls -la dist
 
       - name: Upload bundles
