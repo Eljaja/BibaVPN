@@ -135,7 +135,8 @@ close on EOF. This negotiation also applies to dedicated overflow tunnels.
 Mux records carry a big-endian `u32` stream ID, one flags byte, a big-endian
 `u32` payload length and the payload. On stream zero, a `WIN` carrying
 `BFC1 | kind:u8 | receive_window:u32be` negotiates per-stream flow control.
-The client sends kind 1. Growth-capable servers first send kind 4 (fixed
+The client sends kind 1 and can follow it with kind 6 to accept explicit
+growth denials. Growth-capable servers first send kind 4 (fixed
 server window) or 5 (adaptive server window). Both imply TCP confirmation.
 The server then sends kind 3 for confirmation-only clients and kind 2 for
 credit-only clients. The first recognized reply determines the session mode.
@@ -153,15 +154,26 @@ requires a server with mux confirmation. Older clients can still send plain
 or credit-only OPEN records to a new server.
 
 For admission the client reserves the larger of the two advertised windows
-from a 64 MiB session budget before OPEN. A regular v3 client can switch to
-a dedicated tunnel if no session has capacity. It never replays an OPEN
-that might already have reached the destination.
+from a 64 MiB session budget before OPEN. The server allows 72 MiB so
+closing streams can finish draining. If admission fails before any outbound
+connect, the server may answer a confirmed OPEN with `RST` (`0x08`) carrying
+exactly the four ASCII bytes `BUSY`. Only while awaiting confirmation can the
+client use this signal to try another session. Older clients see a reset.
+Regular v3 clients can fall back to a dedicated tunnel when the pool is full.
+An ordinary reset or lost confirmation never permits replay.
+
+The writer prioritizes `CONFIRM` ahead of queued bulk data and preserves
+the order of each stream. Pending nonzero-stream `WIN` updates can be
+combined into one big-endian `u32` credit delta.
 
 After kind 4 or 5, a client that observes 2 MiB of progress within 500 ms
 can reserve additional credit and send a stream `GROW` record (flag `0x80`,
 one-byte mask). Bit `0x01` grants a client receive window of 4 MiB. Bit
 `0x02` requests a server receive window of 4 MiB and requires kind 5.
 Only the server's `GROW` response with mask `0x02` grants the latter.
+If the client sent kind 6, an updated server can deny that request with
+`GROW` mask `0x00`. The client releases any excess reservation while
+honoring credit it has already granted. Older servers can omit the denial.
 Each direction grows at most once from 2 MiB. Explicit windows stay fixed.
 
 ### UDP inner records (inside AEAD, after UDP_MUX is open)
@@ -484,7 +496,9 @@ rejected, wrong/missing client AUTH rejected).
 
 These options shape TLS/WebSocket timing and framing; they apply on top of the tunnel.
 
-- `--ws-ping-secs`, `--ws-ping-jitter-percent`, `--ws-binary-send-jitter-ms`
+- With `--ws-ping-secs` enabled, TCP mux endpoints and the UDP mux client retire a silent WebSocket after three ping intervals (at least five seconds). Any incoming frame, including a Pong, resets the timer. Zero disables this check.
+- Each client TCP tunnel setup attempt has a 15-second deadline through TLS, WebSocket upgrade, authentication and mux opening. Dedicated TCP OPEN has a separate 15-second deadline for sending and receiving status.
+- `--ws-ping-jitter-percent`, `--ws-binary-send-jitter-ms`
 - `--ws-jitter-min-ms` / `--ws-jitter-max-ms` — per-frame send delay range (replaces
   uniform `--ws-binary-send-jitter-ms` when min/max are set); presets may fill
   these when both min and max are left at **0** (`stealth_v12` / `apply_preset_ws_jitter`)

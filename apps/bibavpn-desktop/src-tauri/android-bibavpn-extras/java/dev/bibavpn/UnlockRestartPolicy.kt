@@ -1,5 +1,8 @@
 package dev.bibavpn
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
 enum class UnlockRestartEvent {
     SCREEN_ON,
     USER_PRESENT,
@@ -37,5 +40,51 @@ object UnlockRestartPolicy {
             return UnlockRestartDecision.Skip("no saved config")
         }
         return UnlockRestartDecision.Restart
+    }
+}
+
+/** Guarded by the service's networkTrackingLock. A busy worker polls again on completion. */
+internal class HandoverRestartPolicy<T : Any> {
+    var pending: T? = null
+        private set
+    private var stableAt = 0L
+
+    fun select(network: T, now: Long) {
+        if (network == pending) return
+        pending = network
+        stableAt = now + 1500L
+    }
+
+    fun cancel() {
+        pending = null
+    }
+
+    /** Null means idle, a positive delay means recheck, and zero consumes one stable handover. */
+    fun pollDelayMs(selected: T?, now: Long, lastRestart: Long, busy: Boolean): Long? {
+        if (pending == null) return null
+        if (pending != selected) {
+            cancel()
+            return null
+        }
+        if (busy) return null
+        val delay = maxOf(0L, stableAt - now, lastRestart + UnlockRestartPolicy.THROTTLE_THRESHOLD_MS - now)
+        if (delay == 0L) cancel()
+        return delay
+    }
+}
+
+/** One cancellation signal per connection, so a fast reconnect cannot revive an old worker. */
+internal class RestartSession {
+    private val stopped = CountDownLatch(1)
+    val stopRequested: Boolean get() = stopped.count == 0L
+
+    fun stop() = stopped.countDown()
+
+    /** JNI can still be joining the old client or waiting for the SOCKS port after a handover. */
+    internal inline fun startWithRecovery(preserveTunnel: Boolean, start: () -> String?): String? {
+        if (stopRequested) return null
+        val error = start() ?: return null
+        if (!preserveTunnel || stopped.await(750L, TimeUnit.MILLISECONDS)) return error
+        return if (stopRequested) error else start()
     }
 }

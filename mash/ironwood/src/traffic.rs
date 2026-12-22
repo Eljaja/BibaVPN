@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::crypto::PublicKey;
@@ -24,7 +25,8 @@ pub(crate) struct TrafficPacket {
     pub source: PublicKey,
     pub dest: PublicKey,
     pub watermark: u64,
-    pub payload: Vec<u8>,
+    /// The recovery cache and the outbound queue share one immutable payload.
+    pub payload: Bytes,
 }
 
 impl TrafficPacket {
@@ -35,7 +37,7 @@ impl TrafficPacket {
             source,
             dest,
             watermark: u64::MAX,
-            payload,
+            payload: payload.into(),
         }
     }
 
@@ -61,8 +63,7 @@ impl TrafficPacket {
         self.source = other.source;
         self.dest = other.dest;
         self.watermark = other.watermark;
-        self.payload.clear();
-        self.payload.extend_from_slice(&other.payload);
+        self.payload = other.payload.clone();
     }
 }
 
@@ -593,7 +594,7 @@ mod tests {
             source: [src; 32],
             dest: [dst; 32],
             watermark: u64::MAX,
-            payload: payload.to_vec(),
+            payload: Bytes::copy_from_slice(payload),
         }
     }
 
@@ -611,8 +612,8 @@ mod tests {
         }
         queue.deliver(make_packet(1, 2, b"second"));
         tokio::time::timeout(Duration::from_secs(1), async {
-            assert_eq!(queue.recv().await.payload, b"first");
-            assert_eq!(queue.recv().await.payload, b"second");
+            assert_eq!(queue.recv().await.payload.as_ref(), b"first");
+            assert_eq!(queue.recv().await.payload.as_ref(), b"second");
         }).await.unwrap();
     }
 
@@ -688,9 +689,9 @@ mod tests {
         assert!(!q.is_empty());
 
         let p1 = q.pop().unwrap();
-        assert_eq!(p1.payload, b"hello");
+        assert_eq!(p1.payload.as_ref(), b"hello");
         let p2 = q.pop().unwrap();
-        assert_eq!(p2.payload, b"world");
+        assert_eq!(p2.payload.as_ref(), b"world");
         assert!(q.is_empty());
         assert!(q.pop().is_none());
     }
@@ -725,11 +726,11 @@ mod tests {
 
         // All go to dest 10, from different sources
         let p1 = q.pop().unwrap();
-        assert_eq!(p1.payload, b"a");
+        assert_eq!(p1.payload.as_ref(), b"a");
         let p2 = q.pop().unwrap();
-        assert_eq!(p2.payload, b"b");
+        assert_eq!(p2.payload.as_ref(), b"b");
         let p3 = q.pop().unwrap();
-        assert_eq!(p3.payload, b"c");
+        assert_eq!(p3.payload.as_ref(), b"c");
     }
 
     #[test]
@@ -740,7 +741,7 @@ mod tests {
 
         p1.copy_from(&p2);
         assert_eq!(p1.source, [3; 32]);
-        assert_eq!(p1.payload, b"copy target");
+        assert_eq!(p1.payload.as_ref(), b"copy target");
         assert!(p1.path.is_empty());
     }
 

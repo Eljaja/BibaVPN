@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 1.7.8
+
+- TCP mux allows 8 MiB of extra server capacity for draining writes. A pre-connect `BUSY` rejection lets the client try another session without duplicating a connection. Confirmations take priority over bulk data, credit updates coalesce, and peers can report denied window growth.
+- TCP setup attempts time out after 15 seconds. With pings enabled, TCP and UDP mux clients discard silent sessions after three intervals (at least five seconds).
+- Desktop recovery checks a second destination and waits for three failed rounds without successful mux opens. Android retains pending network changes across restart throttling and cancels stale workers on disconnect.
+- Mesh nodes bind only explicit listeners. Route discovery retries pending packets in order and keeps the latest matching payload. Mesh TCP uses CUBIC, caps jumbo MSS at 32 KiB and retains 2 MiB per direction. UDP keeps the full mesh MTU.
+
+## 1.7.7
+
 - Добавлена кнопка обновления в настройках desktop-приложения. Она проверяет GitHub Releases, скачивает подписанный updater-артефакт и перезапускает BibaVPN после установки.
 - Сборка релизов desktop-приложения теперь готовит артефакты Tauri updater для Linux, Windows и macOS.
 

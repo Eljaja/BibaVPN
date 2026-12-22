@@ -111,6 +111,16 @@ impl Drop for StartingCore {
     }
 }
 
+fn mesh_config(peers: Vec<String>) -> config::Config {
+    let mut cfg = config::generate();
+    cfg.peers = peers;
+    // Core::start binds every generated listener, including the wildcard default.
+    // Only the explicit, fallible listen loop in start_inner should bind sockets.
+    cfg.listen.clear();
+    cfg.multicast_interfaces.clear();
+    cfg
+}
+
 impl MeshNode {
     /// Cleanup retains the permit, so cancelling a scan cannot overlap a new
     /// third trial core with two cores that are still shutting down.
@@ -130,9 +140,7 @@ impl MeshNode {
     }
 
     async fn start_inner(peers: Vec<String>, listen: Vec<String>, permit: Option<tokio::sync::OwnedSemaphorePermit>) -> anyhow::Result<Self> {
-        let mut cfg = config::generate();
-        cfg.peers = peers;
-        cfg.multicast_interfaces.clear();
+        let cfg = mesh_config(peers);
         let signing_key = cfg.signing_key().map_err(anyhow::Error::msg)?;
         let address = config::addr_for_key(&signing_key.verifying_key().to_bytes());
         let core = Core::new(signing_key, cfg);
@@ -242,5 +250,25 @@ impl AsyncWrite for ServerStream {
             Self::Direct(s) => Pin::new(s).poll_shutdown(cx),
             Self::Mesh(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_config_has_no_implicit_listeners() {
+        let cfg = mesh_config(vec![]);
+        assert!(cfg.listen.is_empty());
+        assert!(cfg.multicast_interfaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_listener_bind_failure_stops_startup() {
+        let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("tcp://{}", busy.local_addr().unwrap());
+        let result = MeshNode::start(vec![], vec![uri]).await;
+        assert!(result.is_err(), "explicit listen address was ignored");
     }
 }

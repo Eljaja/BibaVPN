@@ -4,20 +4,18 @@ mod liveness;
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
-use smoltcp::iface::{Config as SmolConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities};
+use smoltcp::iface::{Config as SmolConfig, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::socket::{icmp, tcp, udp, Socket};
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{
-    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv6Address, Ipv6Cidr,
-};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv6Cidr};
 #[cfg(feature = "ckr")]
 use smoltcp::wire::{Ipv4Address, Ipv4Cidr};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -126,18 +124,23 @@ impl NetstackState {
     fn run_poll(&mut self, now: SmolInstant) -> (Vec<Vec<u8>>, Vec<Waker>) {
         static POLL_COUNT: AtomicU64 = AtomicU64::new(0);
         self.tcp_liveness.expire(&mut self.sockets, now);
+        self.iface.poll_maintenance(now);
         loop {
-            // smoltcp drains its Device within one poll. Service listeners
-            // between packets so a SYN batch cannot exhaust the listen pool.
-            let incoming = match self.device.rx_queue.front() {
-                Some(packet) => self.tcp_liveness.observe(packet, &self.sockets, now),
+            // Service listeners between packets so a SYN batch cannot exhaust the pool.
+            let segment = self
+                .device
+                .rx_queue
+                .front_mut()
+                .and_then(|packet| device::prepare_tcp(packet));
+            let incoming = match segment {
+                Some((src, dst, tcp)) => self.tcp_liveness.observe(src, dst, tcp, &self.sockets, now),
                 None => None,
             };
-            self.iface.poll(
-                now,
-                &mut SinglePacketDevice { device: &mut self.device, received: false },
-                &mut self.sockets,
-            );
+            self.iface
+                .poll_ingress_single(now, &mut self.device, &mut self.sockets);
+            while self.iface.poll_egress(now, &mut self.device, &mut self.sockets)
+                == PollResult::SocketStateChanged
+            {}
             if let Some(incoming) = incoming {
                 incoming.confirm(&self.sockets, now);
             }
@@ -201,14 +204,7 @@ impl NetstackState {
 
     /// Create a new TCP socket with standard buffers.
     fn new_tcp_socket(&mut self) -> SocketHandle {
-        let rx = tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]);
-        let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]);
-        let mut socket = tcp::Socket::new(rx, tx);
-        // Interactive tunneled requests should not wait for previous ACKs.
-        socket.set_nagle_enabled(false);
-        socket.set_keep_alive(Some(TCP_KEEP_ALIVE.into()));
-        socket.set_timeout(Some(TCP_TIMEOUT.into()));
-        self.sockets.add(socket)
+        self.sockets.add(mesh_tcp_socket())
     }
 
     /// Create a new UDP socket with standard buffers.
@@ -396,15 +392,14 @@ impl YggNetstack {
         let mut iface = Interface::new(cfg, &mut device, now);
 
         // Assign our Yggdrasil address.
-        let ip6 = Ipv6Address::from_bytes(&our_addr.octets());
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(ip6, 128)));
+            let _ = addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(our_addr, 128)));
         });
 
         // Default IPv6 route so smoltcp routes outgoing packets through our device.
         iface
             .routes_mut()
-            .add_default_ipv6_route(ip6)
+            .add_default_ipv6_route(our_addr)
             .expect("failed to add default route");
 
         // CKR: if an IPv4 address is configured, assign it and add a default route.
@@ -564,24 +559,14 @@ impl YggNetstack {
     /// For Yggdrasil-only builds accepts IPv6 only; with the `ckr` feature
     /// also accepts IPv4 (routed via Crypto-Key Routing).
     pub async fn dial_tcp(&self, remote: SocketAddr) -> io::Result<TcpStream> {
-        let remote_ep = match remote {
-            SocketAddr::V6(a) => {
-                let ip6 = Ipv6Address::from_bytes(&a.ip().octets());
-                IpEndpoint::new(IpAddress::Ipv6(ip6), a.port())
-            }
-            #[cfg(feature = "ckr")]
-            SocketAddr::V4(a) => {
-                let ip4 = Ipv4Address::from_bytes(&a.ip().octets());
-                IpEndpoint::new(IpAddress::Ipv4(ip4), a.port())
-            }
-            #[cfg(not(feature = "ckr"))]
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected IPv6 address",
-                ))
-            }
-        };
+        #[cfg(not(feature = "ckr"))]
+        if remote.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected IPv6 address",
+            ));
+        }
+        let remote_ep = IpEndpoint::from(remote);
 
         // Pick a random local ephemeral port.
         let local_port: u16 = rand::random::<u16>() % 16384 + 49152;
@@ -650,11 +635,7 @@ impl YggNetstack {
 
     /// Start a TCP listener on the given Yggdrasil address/port.
     pub fn listen_tcp(&self, port: u16) -> io::Result<TcpListener> {
-        let ip6 = Ipv6Address::from_bytes(&self.our_addr.octets());
-        let listen_ep = IpListenEndpoint {
-            addr: Some(IpAddress::Ipv6(ip6)),
-            port,
-        };
+        let listen_ep = IpListenEndpoint::from((self.our_addr, port));
 
         {
             let mut s = lock_state(&self.state);
@@ -692,11 +673,7 @@ impl YggNetstack {
 
     /// Bind a UDP socket on the given Yggdrasil address/port.
     pub fn bind_udp(&self, port: u16) -> io::Result<UdpSocket> {
-        let ip6 = Ipv6Address::from_bytes(&self.our_addr.octets());
-        let listen_ep = IpListenEndpoint {
-            addr: Some(IpAddress::Ipv6(ip6)),
-            port,
-        };
+        let listen_ep = IpListenEndpoint::from((self.our_addr, port));
 
         let handle = {
             let mut s = lock_state(&self.state);
@@ -989,15 +966,7 @@ impl UdpSocket {
                 return Poll::Ready(match sock.recv_slice(buf) {
                     Ok((n, meta)) => {
                         let addr = match meta.endpoint.addr {
-                            IpAddress::Ipv6(a) => {
-                                let octets: [u8; 16] = a.as_bytes().try_into().unwrap();
-                                SocketAddr::V6(SocketAddrV6::new(
-                                    Ipv6Addr::from(octets),
-                                    meta.endpoint.port,
-                                    0,
-                                    0,
-                                ))
-                            }
+                            IpAddress::Ipv6(a) => SocketAddr::new(a.into(), meta.endpoint.port),
                             _ => {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -1019,7 +988,7 @@ impl UdpSocket {
 
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
         let target_ip = match target {
-            SocketAddr::V6(a) => Ipv6Address::from_bytes(&a.ip().octets()),
+            SocketAddr::V6(a) => *a.ip(),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1081,8 +1050,8 @@ impl PingSocket {
         };
         let mut packet = vec![0u8; repr.buffer_len()];
         repr.emit(
-            &IpAddress::Ipv6(Ipv6Address::from_bytes(&self.our_addr.octets())),
-            &IpAddress::Ipv6(Ipv6Address::from_bytes(&dst.octets())),
+            &self.our_addr,
+            &dst,
             &mut smoltcp::wire::Icmpv6Packet::new_unchecked(&mut packet),
             &ChecksumCapabilities::ignored(),
         );
@@ -1097,19 +1066,14 @@ impl PingSocket {
             }
             let sock = s.sockets.get_mut::<icmp::Socket>(self.handle);
             if sock.can_send() {
-                return Poll::Ready(
-                    match sock.send_slice(
-                        &packet,
-                        IpAddress::Ipv6(Ipv6Address::from_bytes(&dst.octets())),
-                    ) {
-                        Ok(()) => {
-                            drop(s);
-                            self.poll_wakeup.notify_one();
-                            Ok(())
-                        }
-                        Err(e) => Err(io::Error::other(format!("{:?}", e))),
-                    },
-                );
+                return Poll::Ready(match sock.send_slice(&packet, IpAddress::Ipv6(dst)) {
+                    Ok(()) => {
+                        drop(s);
+                        self.poll_wakeup.notify_one();
+                        Ok(())
+                    }
+                    Err(e) => Err(io::Error::other(format!("{:?}", e))),
+                });
             }
             s.wakers.push(cx.waker().clone());
             Poll::Pending
@@ -1142,10 +1106,7 @@ impl PingSocket {
         .await?;
 
         let src_ip = match src {
-            IpAddress::Ipv6(a) => {
-                let octets: [u8; 16] = a.as_bytes().try_into().unwrap();
-                Ipv6Addr::from(octets)
-            }
+            IpAddress::Ipv6(a) => a,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1178,43 +1139,24 @@ async fn join_with_grace(handle: &mut tokio::task::JoinHandle<()>) {
     }
 }
 
-/// Create a socket in LISTEN state on the given endpoint.
-fn new_listen_socket(sockets: &mut SocketSet, ep: IpListenEndpoint) -> SocketHandle {
+/// Keep the same TCP settings for dialers, listeners and pool replacements.
+fn mesh_tcp_socket() -> tcp::Socket<'static> {
     let rx = tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]);
     let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]);
     let mut sock = tcp::Socket::new(rx, tx);
+    sock.set_congestion_control(tcp::CongestionControl::Cubic);
+    // Interactive tunneled requests should not wait for previous ACKs.
     sock.set_nagle_enabled(false);
     sock.set_keep_alive(Some(TCP_KEEP_ALIVE.into()));
     sock.set_timeout(Some(TCP_TIMEOUT.into()));
+    sock
+}
+
+/// Create a socket in LISTEN state on the given endpoint.
+fn new_listen_socket(sockets: &mut SocketSet, ep: IpListenEndpoint) -> SocketHandle {
+    let mut sock = mesh_tcp_socket();
     let _ = sock.listen(ep);
     sockets.add(sock)
-}
-
-/// Limit smoltcp's ingress drain to one packet without moving or copying queues.
-struct SinglePacketDevice<'a> {
-    device: &'a mut YggDevice,
-    received: bool,
-}
-
-impl Device for SinglePacketDevice<'_> {
-    type RxToken<'a> = device::YggRxToken where Self: 'a;
-    type TxToken<'a> = device::YggTxToken<'a> where Self: 'a;
-
-    fn receive(&mut self, timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.received {
-            return None;
-        }
-        self.received = true;
-        self.device.receive(timestamp)
-    }
-
-    fn transmit(&mut self, timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        self.device.transmit(timestamp)
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        self.device.capabilities()
-    }
 }
 
 /// Parse an IPv4 CIDR string like "10.99.0.1/24" into a smoltcp address +
@@ -1224,7 +1166,7 @@ fn parse_ipv4_cidr(cidr: &str) -> Option<(Ipv4Address, u8)> {
     let (addr_str, prefix_str) = cidr.split_once('/')?;
     let addr: std::net::Ipv4Addr = addr_str.trim().parse().ok()?;
     let prefix: u8 = prefix_str.trim().parse().ok()?;
-    Some((Ipv4Address::from_bytes(&addr.octets()), prefix))
+    Some((addr, prefix))
 }
 
 #[cfg(test)]
@@ -1236,16 +1178,19 @@ mod tests {
 
     // No overlay tasks: each test controls exactly when commands and packets run.
     fn isolated_netstack(host: u16) -> YggNetstack {
+        isolated_netstack_with_mtu(host, 1500)
+    }
+
+    fn isolated_netstack_with_mtu(host: u16, mtu: usize) -> YggNetstack {
         let our_addr = Ipv6Addr::new(0x200, 0, 0, 0, 0, 0, 0, host);
-        let mut device = YggDevice::new(1500);
+        let mut device = YggDevice::new(mtu);
         let mut cfg = SmolConfig::new(HardwareAddress::Ip);
         cfg.random_seed = u64::from(host);
         let mut iface = Interface::new(cfg, &mut device, SmolInstant::from_millis(0));
-        let ip = Ipv6Address::from_bytes(&our_addr.octets());
         iface.update_ip_addrs(|addrs| {
-            addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(ip, 128))).unwrap();
+            addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(our_addr, 128))).unwrap();
         });
-        iface.routes_mut().add_default_ipv6_route(ip).unwrap();
+        iface.routes_mut().add_default_ipv6_route(our_addr).unwrap();
         YggNetstack {
             state: Arc::new(Mutex::new(NetstackState {
                 iface,
@@ -1261,7 +1206,7 @@ mod tests {
             poll_wakeup: Arc::new(Notify::new()),
             tasks: Mutex::new(None),
             our_addr,
-            mtu: 1500,
+            mtu,
         }
     }
 
@@ -1302,6 +1247,8 @@ mod tests {
         }
         count
     }
+
+    mod jumbo;
 
     #[tokio::test]
     async fn cancelled_dial_releases_socket_at_every_handoff() {

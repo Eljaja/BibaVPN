@@ -33,9 +33,13 @@ const MAX_STREAMS: usize = 256;
 // Before OPEN the client reserves the larger of the two advertised windows.
 // Growth is client-initiated so it cannot consume unaccounted server capacity.
 // Each received slice retains at most twice its logical size (see compaction below),
-// so total backing is bounded by 128MiB, plus bounded queue metadata. A dequeue
+// so backing is bounded by twice the receive budget, plus queue metadata. A dequeue
 // does not return credit: both its Flow reservation and bytes live through write_all.
 const RECEIVE_BUDGET: usize = 64 * 1024 * 1024;
+// A client can finish both halves while the exit still drains writes to a slow
+// destination. Allow two maximum-size flows of overlap without unbounded admission.
+const SERVER_RECEIVE_BUDGET: usize = RECEIVE_BUDGET + 2 * MAX_ADAPTIVE_WINDOW as usize;
+const BUSY: &[u8] = b"BUSY";
 const RECEIVE_BACKING_FACTOR: usize = 2;
 
 /// `backing_capacity` is captured from the owned Vec before any prefix slicing.
@@ -61,6 +65,8 @@ const CAP_CONNECT: u8 = 3;
 // larger client receive window. Only a client that saw one of these may send GROW.
 const CAP_GROW_FIXED: u8 = 4;
 const CAP_GROW_ADAPTIVE: u8 = 5;
+// Optional client advertisement. Older clients reject an explicit growth denial.
+const CAP_GROW_STATUS: u8 = 6;
 const GROW: u8 = 0x80;
 const CLIENT_RX: u8 = 1;
 const SERVER_RX: u8 = 2;
@@ -122,6 +128,7 @@ struct ReceiveState {
     // Held through pending connect, both pumps and queued output, including growth.
     reservation: OwnedSemaphorePermit,
     awaiting_confirmation: bool,
+    busy: bool,
     fin: bool,
 }
 
@@ -147,6 +154,7 @@ struct Flow {
     negotiated: bool,
     send: StdMutex<SendState>,
     send_ready: Notify,
+    queued_credit: AtomicU32,
     receive: StdMutex<ReceiveState>,
     receive_ready: Notify,
     cancelled: watch::Sender<bool>,
@@ -170,6 +178,7 @@ impl Flow {
                 available: limit,
             }),
             send_ready: Notify::new(),
+            queued_credit: AtomicU32::new(0),
             receive: StdMutex::new(ReceiveState {
                 queue: VecDeque::new(),
                 bytes: 0,
@@ -178,6 +187,7 @@ impl Flow {
                 growth,
                 reservation,
                 awaiting_confirmation: false,
+                busy: false,
                 fin: false,
             }),
             receive_ready: Notify::new(),
@@ -210,6 +220,9 @@ impl Flow {
         loop {
             let ready = self.receive_ready.notified();
             if *self.cancelled.borrow() {
+                if self.receive.lock().unwrap().busy {
+                    return Err(MuxSessionFull.into());
+                }
                 bail!("mux stream reset before connect confirmation");
             }
             if !self.receive.lock().unwrap().awaiting_confirmation {
@@ -359,6 +372,7 @@ pub(super) struct Endpoint {
     closed: AtomicBool,
     negotiation: watch::Sender<Negotiation>,
     negotiation_logged: AtomicBool,
+    growth_status: AtomicBool,
     negotiation_deadline: Instant,
     session_stop: watch::Sender<bool>,
 }
@@ -405,7 +419,11 @@ impl Endpoint {
             cfg,
             timing,
             streams: StdMutex::new(HashMap::new()),
-            receive_budget: Arc::new(Semaphore::new(RECEIVE_BUDGET)),
+            receive_budget: Arc::new(Semaphore::new(if client {
+                RECEIVE_BUDGET
+            } else {
+                SERVER_RECEIVE_BUDGET
+            })),
             output_budget: Arc::new(Semaphore::new(OUTPUT_BUDGET)),
             output,
             control,
@@ -416,6 +434,7 @@ impl Endpoint {
             closed: AtomicBool::new(false),
             negotiation: watch::channel(Negotiation::Pending).0,
             negotiation_logged: AtomicBool::new(false),
+            growth_status: AtomicBool::new(false),
             negotiation_deadline: Instant::now() + NEGOTIATION_WAIT,
             session_stop: watch::channel(false).0,
         })
@@ -515,6 +534,16 @@ impl Endpoint {
     fn handle_growth(&self, sid: u32, flow: &Arc<Flow>, mask: u8) -> anyhow::Result<()> {
         let mut state = flow.receive.lock().unwrap();
         let grant = match state.growth {
+            Growth::AwaitingGrant if mask == 0 => {
+                // Preserve any increase we already advertised for our own receiver.
+                let keep = state.limit.max(MUX_INITIAL_WINDOW) as usize;
+                let excess = state.reservation.num_permits().saturating_sub(keep);
+                if excess > 0 {
+                    drop(state.reservation.split(excess).expect("reserved growth"));
+                }
+                state.growth = Growth::Disabled;
+                return Ok(());
+            }
             Growth::AwaitingGrant if mask == SERVER_RX => false,
             Growth::Server if mask != 0 && mask & !(CLIENT_RX | SERVER_RX) == 0 => {
                 if mask & SERVER_RX != 0 && !self.cfg.mux_window_mib.adaptive {
@@ -538,6 +567,8 @@ impl Endpoint {
         }
         if grant {
             self.control(sid, GROW, vec![SERVER_RX], Some(flow.clone()))?;
+        } else if !self.client && mask & SERVER_RX != 0 && self.growth_status.load(Ordering::Acquire) {
+            self.control(sid, GROW, vec![0], Some(flow.clone()))?;
         }
         Ok(())
     }
@@ -550,7 +581,8 @@ impl Endpoint {
         }
         let window = self.admission_bytes(self.negotiation.borrow().window()) as usize;
         let available = self.receive_budget.available_permits();
-        let reserved = (RECEIVE_BUDGET - available).div_ceil(window);
+        let budget = if self.client { RECEIVE_BUDGET } else { SERVER_RECEIVE_BUDGET };
+        let reserved = (budget - available).div_ceil(window);
         let full = available < window || self.streams.lock().unwrap().len() >= MAX_STREAMS;
         let backlog = OUTPUT_BUDGET - self.output_budget.available_permits()
             + self.output.max_capacity() - self.output.capacity()
@@ -698,6 +730,17 @@ impl Endpoint {
         }
     }
 
+    // At most one outstanding WIN per flow. The writer takes the accumulated
+    // delta atomically, so a concurrent increment either joins it or queues anew.
+    fn queue_credit(&self, sid: u32, flow: &Arc<Flow>, amount: u32) -> anyhow::Result<()> {
+        flow.publish_credit(amount, || {
+            if flow.queued_credit.fetch_add(amount, Ordering::AcqRel) == 0 {
+                self.control(sid, MUX_FLAG_WIN, Vec::new(), Some(flow.clone()))?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) async fn open_stream<S>(
         self: &Arc<Self>,
         mut local: S,
@@ -837,14 +880,7 @@ impl Endpoint {
                         pending_credit >= state.limit / 8 || state.queue.is_empty()
                     };
                     if publish {
-                        flow.publish_credit(pending_credit, || {
-                            self.control(
-                                sid,
-                                MUX_FLAG_WIN,
-                                pending_credit.to_be_bytes().to_vec(),
-                                Some(flow.clone()),
-                            )
-                        })?;
+                        self.queue_credit(sid, &flow, pending_credit)?;
                         self.record_progress(sid, &flow, pending_credit)?;
                         pending_credit = 0;
                     }
@@ -902,6 +938,8 @@ impl Endpoint {
                 } else if let Some(window) = parse_capability(&payload, 2) {
                     self.settle_negotiation_if_pending(Negotiation::Credit(window));
                 }
+            } else if parse_capability(&payload, CAP_GROW_STATUS).is_some() {
+                self.growth_status.store(true, Ordering::Release);
             } else if let Some(window) = parse_capability(&payload, 1) {
                 if !self.settle_negotiation_if_pending(Negotiation::Credit(window)) {
                     return Ok(());
@@ -947,6 +985,12 @@ impl Endpoint {
             };
             let flow = match flow {
                 Ok(flow) => flow,
+                // Only this rejection guarantees that no outbound connect was attempted.
+                // Legacy clients treat the payload as an ordinary reset.
+                Err(error) if confirm && error.is::<MuxSessionFull>() => {
+                    self.control(sid, MUX_FLAG_RST, BUSY.to_vec(), None)?;
+                    return Ok(());
+                }
                 Err(_) => {
                     self.control(sid, MUX_FLAG_RST, Vec::new(), self.get(sid))?;
                     return Ok(());
@@ -964,16 +1008,27 @@ impl Endpoint {
                     Ok(Ok(socket)) => {
                         let _ = socket.set_nodelay(true);
                         if confirm {
-                            // Use the DATA queue. A separate control lane could let the
-                            // first bytes from a server-first protocol overtake the ACK.
+                            // Bypass the bulk backlog. Start neither pump until the
+                            // single writer owns CONFIRM, including server-first TCP.
+                            flow.receive.lock().unwrap().awaiting_confirmation = true;
+                            let ack = Output::Record(Record {
+                                sid,
+                                flags: OPEN_CONFIRM,
+                                payload: Vec::new(),
+                                flow: Some(flow.clone()),
+                                _bytes: None,
+                            });
                             tokio::select! {
-                                result = endpoint.send(sid, OPEN_CONFIRM, Vec::new(), flow.clone()) => {
+                                result = endpoint.control.send(ack) => {
                                     if result.is_err() {
                                         endpoint.remove(sid, flow.epoch);
                                         return;
                                     }
                                 }
                                 _ = cancelled.wait_for(|closed| *closed) => return,
+                            }
+                            if flow.wait_for_confirmation().await.is_err() {
+                                return;
                             }
                         }
                         endpoint.bridge(socket, sid, flow, Vec::new()).await;
@@ -1012,6 +1067,10 @@ impl Endpoint {
         };
         // RST aborts immediately. DATA|FIN retains ordering through the receive queue.
         if flags & MUX_FLAG_RST != 0 {
+            if self.client && flags == MUX_FLAG_RST && payload.as_ref() == BUSY {
+                let mut state = flow.receive.lock().unwrap();
+                state.busy = state.awaiting_confirmation;
+            }
             self.remove(sid, flow.epoch);
             return Ok(());
         }
@@ -1074,6 +1133,7 @@ impl Endpoint {
             .expect("one control writer");
         if self.client {
             self.control(0, MUX_FLAG_WIN, capability(1, self.cfg.mux_window_mib.bytes()), None)?;
+            self.control(0, MUX_FLAG_WIN, capability(CAP_GROW_STATUS, self.cfg.mux_window_mib.bytes()), None)?;
         }
         let writer = async {
             let mut adaptive = AdaptivePadState::default();
@@ -1142,15 +1202,26 @@ impl Endpoint {
                                 {
                                     continue;
                                 }
+                                if command.flags == OPEN_CONFIRM {
+                                    flow.confirm()?;
+                                }
                             }
+                            let credit;
+                            let payload = if command.flags == MUX_FLAG_WIN && command.sid != 0 && command.payload.is_empty() {
+                                let flow = command.flow.as_ref().context("missing WIN flow")?;
+                                credit = flow.queued_credit.swap(0, Ordering::AcqRel).to_be_bytes();
+                                credit.as_slice()
+                            } else {
+                                command.payload.as_slice()
+                            };
                             // Normal FIN completion retains its queued DATA and CLOSE.
                             let mut header = [0u8; 9];
                             header[..4].copy_from_slice(&command.sid.to_be_bytes());
                             header[4] = command.flags;
                             header[5..]
-                                .copy_from_slice(&(command.payload.len() as u32).to_be_bytes());
+                                .copy_from_slice(&(payload.len() as u32).to_be_bytes());
                             let blob = self.serialize(
-                                &[&header, &command.payload],
+                                &[&header, payload],
                                 &crypto,
                                 &mut adaptive,
                             )?;
@@ -1169,7 +1240,18 @@ impl Endpoint {
             Ok::<_, anyhow::Error>(())
         };
         let receiver = async {
-            while let Some(message) = reader.next().await {
+            // Any inbound frame proves the peer can still reach us, including
+            // Pong on an idle link. The reader also bounds a stalled writer.
+            let silence = Duration::from_secs(self.cfg.ws_ping_secs.saturating_mul(3).max(5));
+            loop {
+                let message = if self.cfg.ws_ping_secs == 0 {
+                    reader.next().await
+                } else {
+                    tokio::time::timeout(silence, reader.next())
+                        .await
+                        .context("mux peer stopped responding")?
+                };
+                let Some(message) = message else { break };
                 match message? {
                     Message::Binary(blob) => {
                         if blob.len() > self.cfg.max_ws_binary.saturating_mul(4) {
@@ -1296,6 +1378,26 @@ mod tests {
         } else {
             Duration::from_secs(10)
         }
+    }
+
+    #[tokio::test]
+    async fn silent_peer_is_removed_even_when_the_writer_is_blocked() {
+        let mut cfg = config();
+        cfg.ws_ping_secs = 1;
+        let client = Endpoint::new(true, cfg, ServerWsOutTiming::default());
+        let pool = TcpMuxSessionPool::from_sessions(vec![(
+            1,
+            TcpMuxClientHandle { endpoint: client.clone() },
+        )]);
+        let (stream, _silent) = tokio::io::duplex(1);
+        let ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        assert!(pool.pick().await.is_some());
+        let error = timeout(Duration::from_secs(8), client.run(ws, None, None, Duration::ZERO))
+            .await
+            .expect("blocked session outlived its receive deadline")
+            .unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>());
+        assert!(pool.pick().await.is_none());
     }
 
     #[tokio::test]
@@ -1488,13 +1590,13 @@ mod tests {
             assert!(c.add_credit(&1u32.to_be_bytes()).is_err());
             assert!(client.handle_growth(1, &c, SERVER_RX).is_err());
             assert!(server.handle_growth(1, &s, mask).is_err());
-            assert_eq!(server.receive_budget.available_permits(), RECEIVE_BUDGET - server_limit as usize);
+            assert_eq!(server.receive_budget.available_permits(), SERVER_RECEIVE_BUDGET - server_limit as usize);
             drop(request.flow);
             client.shutdown();
             server.shutdown();
             drop((c, s));
             assert_eq!(client.receive_budget.available_permits(), RECEIVE_BUDGET);
-            assert_eq!(server.receive_budget.available_permits(), RECEIVE_BUDGET);
+            assert_eq!(server.receive_budget.available_permits(), SERVER_RECEIVE_BUDGET);
         }
     }
 
@@ -1769,7 +1871,7 @@ mod tests {
     #[tokio::test]
     async fn pending_open_budget_is_reserved_and_reclaimed() {
         let endpoint = endpoint(false);
-        let count = RECEIVE_BUDGET / MUX_INITIAL_WINDOW as usize;
+        let count = SERVER_RECEIVE_BUDGET / MUX_INITIAL_WINDOW as usize;
         for sid in 1..=count as u32 {
             endpoint.allocate(sid, Some(MUX_INITIAL_WINDOW)).unwrap();
         }
@@ -1783,7 +1885,7 @@ mod tests {
         drop(flow);
         assert!(endpoint.allocate(1000, Some(MUX_INITIAL_WINDOW)).is_ok());
         endpoint.shutdown();
-        assert_eq!(endpoint.receive_budget.available_permits(), RECEIVE_BUDGET);
+        assert_eq!(endpoint.receive_budget.available_permits(), SERVER_RECEIVE_BUDGET);
     }
 
     #[tokio::test]
@@ -1942,6 +2044,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_before_connect_preserves_prefix_and_allows_another_session() {
+        let client = endpoint(true);
+        let server = endpoint(false);
+        let (a, b) = ws_pair().await;
+        let c = client.clone();
+        let s = server.clone();
+        let ct = tokio::spawn(async move { c.run(a, None, None, Duration::from_secs(1)).await });
+        let st = tokio::spawn(async move { s.run(b, None, None, Duration::from_secs(1)).await });
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = origin.local_addr().unwrap().port();
+        let _held = server.receive_budget.clone()
+            .try_acquire_many_owned(RECEIVE_BUDGET as u32).unwrap();
+        // All ordinary slots still draining. The exit can still admit a replacement.
+        let overlap = server.allocate(100, Some(MUX_INITIAL_WINDOW)).unwrap();
+        let _remaining = server.receive_budget.clone()
+            .try_acquire_many_owned(server.receive_budget.available_permits() as u32).unwrap();
+        let (mut app, local) = tokio::io::duplex(64);
+        let mut prefix = b"one request".to_vec();
+        let failure = client.open_stream(local, "127.0.0.1", port, &mut prefix,
+            Some((ConnectReply::Http, Duration::from_secs(2)))).await.unwrap_err();
+        assert!(failure.err.is::<MuxSessionFull>());
+        assert!(origin.accept().now_or_never().is_none());
+        assert!(app.read(&mut [0]).now_or_never().is_none());
+        assert_eq!(prefix, b"one request");
+        let other = endpoint(true);
+        let pool = TcpMuxSessionPool::from_sessions(vec![
+            (7, TcpMuxClientHandle { endpoint: client.clone() }),
+            (9, TcpMuxClientHandle { endpoint: other }),
+        ]);
+        assert_eq!(pool.pick_excluding(&[7]).await.unwrap().0, 9);
+        assert!(pool.pick_excluding(&[7, 9]).await.is_none());
+        server.remove(100, overlap.epoch);
+        drop(overlap);
+        client.open_stream(failure.local, "127.0.0.1", port, &mut prefix,
+            Some((ConnectReply::Http, Duration::from_secs(2)))).await.map_err(|e| e.err).unwrap();
+        let (mut connected, _) = origin.accept().await.unwrap();
+        let mut data = [0; 11];
+        timeout(Duration::from_secs(2), connected.read_exact(&mut data)).await.unwrap().unwrap();
+        assert_eq!(&data, b"one request");
+        client.shutdown();
+        server.shutdown();
+        let _ = ct.await;
+        let _ = st.await;
+    }
+
+    #[tokio::test]
+    async fn denied_growth_releases_only_unadvertised_credit() {
+        for adaptive in [false, true] {
+            let mut cfg = config();
+            if !adaptive {
+                cfg.mux_window_mib = MuxWindow::try_from(2).unwrap();
+            }
+            let client = Endpoint::new(true, cfg, ServerWsOutTiming::default());
+            let server = endpoint(false);
+            client.dispatch(0, MUX_FLAG_WIN, capability(CAP_GROW_ADAPTIVE, MUX_INITIAL_WINDOW), Duration::ZERO).await.unwrap();
+            server.negotiation.send_replace(Negotiation::Credit(MUX_INITIAL_WINDOW));
+            server.dispatch(0, MUX_FLAG_WIN, capability(CAP_GROW_STATUS, MUX_INITIAL_WINDOW), Duration::ZERO).await.unwrap();
+            let flow = client.allocate(1, Some(MUX_INITIAL_WINDOW)).unwrap();
+            let peer = server.allocate(1, Some(MUX_INITIAL_WINDOW)).unwrap();
+            let _held = server.receive_budget.clone()
+                .try_acquire_many_owned(server.receive_budget.available_permits() as u32).unwrap();
+            client.record_progress(1, &flow, MUX_INITIAL_WINDOW).unwrap();
+            let mut requests = client.control_rx.lock().unwrap().take().unwrap();
+            let Output::Record(req) = requests.try_recv().unwrap() else { panic!("expected GROW") };
+            server.handle_growth(1, &peer, req.payload[0]).unwrap();
+            let mut replies = server.control_rx.lock().unwrap().take().unwrap();
+            let Output::Record(reply) = replies.try_recv().unwrap() else { panic!("expected denial") };
+            client.dispatch(1, reply.flags, reply.payload, Duration::ZERO).await.unwrap();
+            let reserved = if adaptive { MAX_ADAPTIVE_WINDOW } else { MUX_INITIAL_WINDOW };
+            assert_eq!(client.receive_budget.available_permits(), RECEIVE_BUDGET - reserved as usize);
+            assert_eq!(flow.send.lock().unwrap().limit, MUX_INITIAL_WINDOW);
+            assert_eq!(peer.send.lock().unwrap().limit, reserved);
+            assert!(matches!(flow.receive.lock().unwrap().growth, Growth::Disabled));
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_writer_coalesces_credit_without_losing_bytes() {
+        let server = endpoint(false);
+        let flow = server.allocate(1, Some(MUX_INITIAL_WINDOW)).unwrap();
+        for _ in 0..1024 {
+            flow.enqueue(Bytes::from_static(b"x"), false).unwrap();
+            let bytes = flow.receive().await.unwrap();
+            flow.consumed(bytes.len());
+            server.queue_credit(1, &flow, 1).unwrap();
+        }
+        let (mut peer, ws) = ws_pair().await;
+        let running = server.clone();
+        let task = tokio::spawn(async move { running.run(ws, None, None, Duration::ZERO).await });
+        assert_eq!(recv_record(&mut peer).await, (1, MUX_FLAG_WIN, 1024u32.to_be_bytes().to_vec()));
+        server.shutdown();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
     async fn old_servers_reject_confirmation_before_open_and_keep_plain_streams() {
         for state in [Negotiation::Legacy, Negotiation::Credit(MUX_INITIAL_WINDOW)] {
             let client = endpoint(true);
@@ -2095,6 +2292,12 @@ mod tests {
         let target =
             encode_mux_open_target("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
         for (sid, request) in [(1, flags | OPEN_CONFIRM), (2, flags)] {
+            // A blocked bulk writer must not delay the connection result.
+            let blocked = if request & OPEN_CONFIRM != 0 {
+                Some(server.output_budget.clone().try_acquire_many_owned(OUTPUT_BUDGET as u32).unwrap())
+            } else {
+                None
+            };
             send_record(&mut peer, sid, request, &target).await;
             let (mut origin, _) = timeout(Duration::from_secs(2), listener.accept())
                 .await
@@ -2104,6 +2307,7 @@ mod tests {
             if request & OPEN_CONFIRM != 0 {
                 assert_eq!(recv_record(&mut peer).await, (sid, OPEN_CONFIRM, vec![]));
             }
+            drop(blocked);
             assert_eq!(recv_record(&mut peer).await, (sid, MUX_FLAG_DATA, vec![b'!']));
             origin.shutdown().await.unwrap();
             assert_eq!(recv_record(&mut peer).await, (sid, MUX_FLAG_CLOSE, vec![]));
@@ -2280,6 +2484,9 @@ mod tests {
         let session =
             tokio::spawn(async move { running.run(a, None, None, Duration::from_secs(1)).await });
         let _ = recv_record(&mut old).await; // Old server ignores unknown WIN.
+        let (sid, flags, payload) = recv_record(&mut old).await;
+        assert_eq!((sid, flags), (0, MUX_FLAG_WIN));
+        assert!(parse_capability(&payload, CAP_GROW_STATUS).is_some());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut app = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -2450,7 +2657,7 @@ mod tests {
         assert_eq!(flow.receive.lock().unwrap().bytes, 0);
         drop(data);
         drop(flow);
-        assert_eq!(endpoint.receive_budget.available_permits(), RECEIVE_BUDGET);
+        assert_eq!(endpoint.receive_budget.available_permits(), SERVER_RECEIVE_BUDGET);
     }
 
     #[tokio::test]

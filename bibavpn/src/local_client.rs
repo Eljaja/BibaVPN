@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::Context;
@@ -55,6 +55,12 @@ use bytes::Bytes;
 /// SOCKS UDP: limit concurrent in-flight mux requests per datagram worker pool.
 const SOCKS_UDP_WORKERS: usize = 256;
 
+static CONFIRMED_OPENS: AtomicU64 = AtomicU64::new(0);
+
+/// Desktop recovery samples successful mux opens, excluding isolated profile checks.
+pub fn last_confirmed_open() -> u64 {
+    CONFIRMED_OPENS.load(Ordering::Relaxed)
+}
 
 async fn wait_for_mux_connect(
     session: &SessionGuard,
@@ -96,6 +102,8 @@ async fn tcp_mux_slot_has_sessions(slot: &TcpMuxSlot) -> bool {
 const TCP_MUX_SLOT_RETRIES: u32 = 8;
 /// Fail fast when bringing the tunnel up at VPN connect; per-stream reopen keeps the full ladder.
 const STARTUP_MUX_CONNECT_ATTEMPTS: u32 = 4;
+/// One deadline from TCP dial through authentication and, for mux, MUX_OPEN.
+const OUTER_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const OPEN_STATUS_WAIT: Duration = Duration::from_secs(15);
 
 async fn sleep_mux_slot_retry(attempt: u32) {
@@ -330,6 +338,7 @@ pub struct LocalClientOptions {
 #[derive(Clone)]
 struct ClientCfg {
     route: crate::yb_mesh::ServerRoute,
+    outer_setup_timeout: Duration,
     /// Temporary connectivity checks must never use process-global bypass routes.
     force_tunnel: bool,
     server_host: String,
@@ -388,6 +397,17 @@ struct ClientCfg {
 }
 
 impl ClientCfg {
+    // Keep retries and backoff outside the deadline. Dropping the attempt also
+    // drops its socket, including when a pool is retired during setup.
+    async fn with_setup_timeout<T>(
+        &self,
+        setup: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        timeout(self.outer_setup_timeout, setup)
+            .await
+            .context("outer WSS setup timed out")?
+    }
+
     fn udp_mux_config(&self) -> UdpMuxConfig {
         UdpMuxConfig {
             route: self.route.clone(),
@@ -710,7 +730,7 @@ async fn open_legacy_biba_channel(
 ) -> anyhow::Result<(ClientWs, SharedCrypto, WsBridgeStart)> {
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..OUTBOUND_CONNECT_ATTEMPTS {
-        match one_try_wss_session(cfg).await {
+        match cfg.with_setup_timeout(one_try_wss_session(cfg)).await {
             Ok((mut ws, crypto)) => {
                 let open = encode_v3_open_with_flags(
                     host,
@@ -733,11 +753,15 @@ async fn open_legacy_biba_channel(
                 if blob.len() > cfg.max_ws_binary {
                     anyhow::bail!("sealed OPEN exceeds --max-ws-binary");
                 }
-                ws.send(Message::Binary(Bytes::from(blob)))
-                    .await
-                    .context("send OPEN v3")?;
-                let prefetched = timeout(OPEN_STATUS_WAIT, wait_open_status_or_payload(&mut ws, &crypto))
-                    .await.context("timed out waiting for remote OPEN result")??;
+                // Once OPEN may have reached the server, do not replay it on timeout.
+                let prefetched = timeout(OPEN_STATUS_WAIT, async {
+                    ws.send(Message::Binary(Bytes::from(blob)))
+                        .await
+                        .context("send OPEN v3")?;
+                    wait_open_status_or_payload(&mut ws, &crypto).await
+                })
+                .await
+                .context("timed out waiting for remote OPEN result")??;
                 return Ok((ws, crypto, prefetched));
             }
             Err(e) => {
@@ -940,9 +964,11 @@ async fn next_pool_mux_event<'a, T>(
     Some((ready, current))
 }
 
-async fn prepare_mux_connection(
-    cfg: &ClientCfg,
-) -> anyhow::Result<PreparedMux> {
+async fn prepare_mux_connection(cfg: &ClientCfg) -> anyhow::Result<PreparedMux> {
+    cfg.with_setup_timeout(try_mux_connection(cfg)).await
+}
+
+async fn try_mux_connection(cfg: &ClientCfg) -> anyhow::Result<PreparedMux> {
     if cfg.reality_target.is_some() {
         let mut ws = dial_outer_wss(cfg, "REALITY mux").await?;
         reality_client_handshake(&mut ws, cfg).await?;
@@ -1147,6 +1173,7 @@ async fn run_local_client_session(
 
     let mut cfg = Arc::new(ClientCfg {
         route,
+        outer_setup_timeout: OUTER_SETUP_TIMEOUT,
         force_tunnel,
         server_host: opts.server_host.clone(),
         server_port: opts.server_port,
@@ -1323,9 +1350,11 @@ async fn run_local_client_session(
         info!(target: "bibavpn_client", "remote multiplexed WSS ready");
     } else if opts.yb_mesh_endpoint.is_some() {
         // Require the same remote handshake before announcing a non-mux mesh session.
-        timeout(Duration::from_secs(30), prepare_mux_connection(&cfg))
-            .await
-            .context("mesh startup handshake timed out")??;
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => anyhow::bail!("VPN stopped during mesh startup"),
+            result = prepare_mux_connection(&cfg) => { result.context("mesh startup handshake")?; }
+        }
     }
 
     let socks_listener = TcpListener::bind(&opts.socks_bind)
@@ -2379,6 +2408,7 @@ mod http_split_bypass_tests {
         .expect("tls");
         Arc::new(ClientCfg {
             route: crate::yb_mesh::ServerRoute::Direct,
+            outer_setup_timeout: OUTER_SETUP_TIMEOUT,
             force_tunnel: false,
             server_host: "127.0.0.1".into(),
             server_port: 1,
@@ -2603,6 +2633,115 @@ mod http_split_bypass_tests {
             .expect("handle_http_peer");
         client.await.expect("client");
         origin_task.await.expect("origin");
+    }
+}
+
+#[cfg(test)]
+mod outer_setup_tests {
+    use super::*;
+    use tokio_rustls::{server::TlsStream, TlsAcceptor};
+
+    async fn endpoint() -> (TcpListener, Arc<ClientCfg>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = http_split_bypass_tests::dummy_http_cfg();
+        let client = Arc::make_mut(&mut cfg);
+        client.server_port = listener.local_addr().unwrap().port();
+        client.psk = Some("test-psk".into());
+        client.outer_setup_timeout = Duration::from_secs(1);
+        (listener, cfg)
+    }
+
+    async fn silent_tls_peer(listener: &TcpListener) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut hello = Vec::new();
+        stream.read_to_end(&mut hello).await.unwrap();
+        assert!(!hello.is_empty(), "client never began TLS");
+    }
+
+    async fn accept_hello(
+        listener: &TcpListener,
+        tls: &TlsAcceptor,
+    ) -> (WebSocketStream<TlsStream<TcpStream>>, [u8; 32]) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let stream = tls.accept(stream).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let hello = ws.next().await.unwrap().unwrap().into_data();
+        (ws, crypto_layer::parse_hello_v3(&hello).unwrap())
+    }
+
+    #[tokio::test]
+    async fn silent_tls_retries_then_releases_mux_connector() {
+        let (listener, cfg) = endpoint().await;
+        let (_stop, shutdown) = watch::channel(false);
+        let session = SessionGuard::new(shutdown);
+        let slot = Arc::new(Mutex::new(None));
+        let (result, ()) = timeout(Duration::from_secs(8), async {
+            tokio::join!(connect_tcp_mux_handle_attempts(&cfg, &slot, 2, &session), async {
+                silent_tls_peer(&listener).await;
+                silent_tls_peer(&listener).await;
+            })
+        })
+        .await
+        .expect("a silent TLS peer held the mux connector indefinitely");
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        assert!(session.mux_connect_serial.try_lock().is_ok());
+        assert!(slot.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn mux_refill_expires_both_pending_and_replacement_handshakes() {
+        let (listener, mut cfg) = endpoint().await;
+        Arc::make_mut(&mut cfg).ws_parallel = 2;
+        let tls = TlsAcceptor::from(crate::tls_util::server_self_signed("localhost").unwrap());
+        let (stop, shutdown) = watch::channel(false);
+        let session = SessionGuard::new(shutdown);
+        let slot = Arc::new(Mutex::new(None));
+        timeout(Duration::from_secs(8), async {
+            let (connected, _primary) = tokio::join!(
+                connect_tcp_mux_handle_attempts(&cfg, &slot, 1, &session),
+                async {
+                    let (mut ws, random) = accept_hello(&listener, &tls).await;
+                    let (ack, _) = crypto_layer::build_ack("test-psk", "default", &random).unwrap();
+                    ws.send(Message::Binary(ack.into())).await.unwrap();
+                    ws
+                }
+            );
+            connected.unwrap();
+            silent_tls_peer(&listener).await;
+            silent_tls_peer(&listener).await;
+            let _next = listener.accept().await.unwrap();
+            assert!(tcp_mux_slot_has_sessions(&slot).await);
+            stop.send_replace(true);
+            session.abort_all().await;
+        })
+        .await
+        .expect("a stalled sibling or refill permanently occupied a mux slot");
+    }
+
+    #[tokio::test]
+    async fn dedicated_channel_retries_silent_websocket_upgrade_and_ack() {
+        let (listener, cfg) = endpoint().await;
+        let tls = TlsAcceptor::from(crate::tls_util::server_self_signed("localhost").unwrap());
+        timeout(Duration::from_secs(8), async {
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut first = tls.accept(stream).await.unwrap();
+                let mut method = [0; 4];
+                first.read_exact(&mut method).await.unwrap();
+                assert_eq!(&method, b"GET ");
+                // Keep both sockets open without sending the upgrade or the ACK.
+                let (_second, _) = accept_hello(&listener, &tls).await;
+                listener.accept().await.unwrap().0
+            };
+            let mut third = tokio::select! {
+                stream = server => stream,
+                _ = open_legacy_biba_channel(&cfg, "localhost", 443) => panic!("retry ended early"),
+            };
+            // Cancelling the caller during the next attempt must close that socket too.
+            third.read_to_end(&mut Vec::new()).await.unwrap();
+        })
+        .await
+        .expect("dedicated setup failed to retry or release the cancelled attempt");
     }
 }
 

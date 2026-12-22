@@ -38,15 +38,11 @@ pub(crate) struct PathInfo {
 pub(crate) struct PathRumor {
     /// Cached traffic packet.
     pub traffic: Option<super::traffic::TrafficPacket>,
-    /// When we last sent a lookup on the application-write path (None = never sent).
-    /// Also the expiry base in `cleanup_expired`, so it bounds the rumor's lifetime.
+    /// Last lookup, including maintenance retries. Both send paths share the throttle.
     pub send_time: Option<Instant>,
-    /// When `do_maintenance` last *retried* a lookup (None = never retried). Kept
-    /// separate from `send_time` on purpose: retries must be throttled but must NOT
-    /// extend the rumor's lifetime, or a permanently-unreachable peer would be looked
-    /// up forever instead of expiring `path_timeout` after the last application write.
-    pub retry_time: Option<Instant>,
-    /// When this rumor was created (used as expiry fallback if never sent).
+    /// Only application writes extend the lifetime of an unresolved lookup.
+    pub last_write: Instant,
+    /// Creation time for diagnostics.
     pub created: Instant,
 }
 
@@ -156,47 +152,24 @@ impl Pathfinder {
         if self.rumors.contains_key(&xformed_dest) {
             false
         } else {
+            let now = Instant::now();
             self.rumors.insert(
                 xformed_dest,
                 PathRumor {
                     traffic: None,
                     send_time: None,
-                    retry_time: None,
-                    created: Instant::now(),
+                    last_write: now,
+                    created: now,
                 },
             );
             true
         }
     }
 
-    /// Record that a rumor lookup was sent now (resets expiry timer, like Go's timer.Reset).
+    /// Record a lookup without extending the lifetime of the pending packet.
     pub fn mark_rumor_sent(&mut self, xformed_dest: &PublicKey) {
         if let Some(rumor) = self.rumors.get_mut(xformed_dest) {
             rumor.send_time = Some(Instant::now());
-        }
-    }
-
-    /// Throttle a `do_maintenance` *retry*: skip if either the last application-write
-    /// lookup (`send_time`) or the last retry (`retry_time`) was within `throttle`.
-    pub fn should_throttle_rumor_retry(
-        &self,
-        xformed_dest: &PublicKey,
-        throttle: Duration,
-    ) -> bool {
-        if let Some(rumor) = self.rumors.get(xformed_dest) {
-            let recent = |t: Option<Instant>| t.map_or(false, |t| t.elapsed() < throttle);
-            recent(rumor.send_time) || recent(rumor.retry_time)
-        } else {
-            false
-        }
-    }
-
-    /// Record a maintenance retry. Unlike `mark_rumor_sent` this leaves `send_time`
-    /// untouched, so `cleanup_expired` still bounds the rumor to `path_timeout` after
-    /// the last application write — our own retries do not keep a dead peer alive.
-    pub fn mark_rumor_retry(&mut self, xformed_dest: &PublicKey) {
-        if let Some(rumor) = self.rumors.get_mut(xformed_dest) {
-            rumor.retry_time = Some(Instant::now());
         }
     }
 
@@ -207,8 +180,23 @@ impl Pathfinder {
         traffic: super::traffic::TrafficPacket,
     ) {
         if let Some(rumor) = self.rumors.get_mut(xformed_dest) {
-            rumor.traffic = Some(traffic);
+            // An empty send_lookup trigger must never supersede application data.
+            if !traffic.payload.is_empty() || rumor.traffic.is_none() {
+                rumor.traffic = Some(traffic);
+            }
+            rumor.last_write = Instant::now();
         }
+    }
+
+    /// Transformed keys may collide. Only the exact destination can consume data.
+    pub fn take_rumor_traffic(
+        &mut self,
+        source: &PublicKey,
+        xformed_source: &PublicKey,
+    ) -> Option<super::traffic::TrafficPacket> {
+        self.rumors.get_mut(xformed_source)?.traffic
+            .take_if(|packet| packet.dest == *source)
+            .filter(|packet| !packet.payload.is_empty())
     }
 
     /// Process a path notification response.
@@ -247,7 +235,10 @@ impl Pathfinder {
                     &source[..8], notify_seq, &info.path
                 );
             }
-            return (true, info.cached_traffic.take());
+            // Writes made while broken supersede the last packet on the old path.
+            // Consume both slots so another notify cannot replay the older packet.
+            let cached = info.cached_traffic.take();
+            return (true, self.take_rumor_traffic(&source, &xformed_source).or(cached));
         }
 
         // New path — must have a rumor for this xformed key
@@ -266,20 +257,7 @@ impl Pathfinder {
             notify_path
         );
 
-        let traffic = self
-            .rumors
-            .get_mut(&xformed_source)
-            .and_then(|rumor| {
-                if rumor
-                    .traffic
-                    .as_ref()
-                    .map_or(false, |t| t.dest == source)
-                {
-                    rumor.traffic.take()
-                } else {
-                    None
-                }
-            });
+        let traffic = self.take_rumor_traffic(&source, &xformed_source);
 
         self.paths.insert(
             source,
@@ -348,25 +326,15 @@ impl Pathfinder {
         result
     }
 
-    /// Returns true if the path-notify cache slot for `dest` is empty.
-    /// Used to avoid cloning a full packet on every send when the cache is
-    /// already populated (path is stable, no path-notify has consumed it).
-    pub fn needs_traffic_cache(&self, dest: &PublicKey) -> bool {
-        self.paths
-            .get(dest)
-            .map(|info| info.cached_traffic.is_none())
-            .unwrap_or(false)
-    }
-
-    /// Cache a traffic packet for a destination (sent when path is found or refreshed).
+    /// Replace the recovery packet and report whether this was the first write
+    /// on the path. Only that write can supersede an earlier pending lookup.
     pub fn cache_traffic(
         &mut self,
         dest: &PublicKey,
         traffic: super::traffic::TrafficPacket,
-    ) {
-        if let Some(info) = self.paths.get_mut(dest) {
-            info.cached_traffic = Some(traffic);
-        }
+    ) -> bool {
+        self.paths.get_mut(dest)
+            .is_some_and(|info| info.cached_traffic.replace(traffic).is_none())
     }
 
     /// Clean up expired paths and rumors.
@@ -375,12 +343,7 @@ impl Pathfinder {
         self.paths.retain(|_, info| {
             now.duration_since(info.last_refresh) < path_timeout
         });
-        self.rumors.retain(|_, rumor| {
-            // Use send_time if set (matches Go's timer.Reset on each send),
-            // otherwise fall back to created time.
-            let expiry_base = rumor.send_time.unwrap_or(rumor.created);
-            now.duration_since(expiry_base) < path_timeout
-        });
+        self.rumors.retain(|_, rumor| now.duration_since(rumor.last_write) < path_timeout);
     }
 
     /// Real destination keys of rumors still waiting on a path: they have
@@ -533,9 +496,32 @@ mod tests {
         assert_eq!(pf.paths[&src].path, vec![1, 2, 3]);
     }
 
-    // A maintenance retry must be throttled by path_throttle, but must NOT reset the
-    // rumor's expiry clock (send_time) — otherwise an unreachable peer is looked up
-    // forever instead of expiring path_timeout after the last application write.
+    #[test]
+    fn notify_consumes_newer_matching_rumor_and_discards_old_cache_once() {
+        use crate::traffic::TrafficPacket;
+
+        let mut pf = Pathfinder::new(&make_crypto());
+        let source = [1; 32];
+        let dest = [2; 32];
+        let xform = [3; 32];
+        let timeout = Duration::from_secs(60);
+        pf.learn_path_from_traffic(&dest, &[7]);
+        pf.cache_traffic(&dest, TrafficPacket::new(source, dest, vec![1]));
+        pf.handle_broken(&dest);
+        pf.ensure_rumor(xform);
+        pf.cache_rumor_traffic(&xform, TrafficPacket::new(source, dest, vec![2]));
+
+        // A colliding destination and a rejected sequence cannot consume the packet.
+        assert!(pf.accept_notify([4; 32], xform, 1, vec![1], timeout).1.is_none());
+        assert!(!pf.accept_notify(dest, xform, 0, vec![7], timeout).0);
+        let (accepted, packet) = pf.accept_notify(dest, xform, 1, vec![7], timeout);
+        assert!(accepted);
+        assert_eq!(packet.unwrap().payload[0], 2);
+        assert!(pf.rumors[&xform].traffic.is_none());
+        assert!(pf.accept_notify(dest, xform, 2, vec![8], timeout).1.is_none());
+    }
+
+    // Retrying a lookup must not keep an unreachable destination alive.
     #[test]
     fn rumor_retry_throttles_without_extending_lifetime() {
         let crypto = make_crypto();
@@ -544,14 +530,11 @@ mod tests {
         let throttle = Duration::from_secs(1);
 
         pf.ensure_rumor(xform);
-        assert!(!pf.should_throttle_rumor_retry(&xform, throttle)); // never retried
-
-        pf.mark_rumor_retry(&xform);
-        assert!(pf.should_throttle_rumor_retry(&xform, throttle)); // just retried
-
-        assert!(
-            pf.rumors[&xform].send_time.is_none(),
-            "maintenance retry must not extend rumor lifetime"
-        );
+        assert!(!pf.should_throttle_rumor(&xform, throttle));
+        pf.rumors.get_mut(&xform).unwrap().last_write -= Duration::from_secs(61);
+        pf.mark_rumor_sent(&xform);
+        assert!(pf.should_throttle_rumor(&xform, throttle));
+        pf.cleanup_expired(Duration::from_secs(60));
+        assert!(!pf.rumors.contains_key(&xform));
     }
 }

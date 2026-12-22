@@ -9,6 +9,8 @@ mod logging;
 mod profile_checks;
 mod peer_swap;
 mod split_tunnel;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod watchdog;
 
 #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
 mod process_limits;
@@ -110,6 +112,8 @@ fn config_io_guard() -> std::sync::MutexGuard<'static, ()> {
 struct ActiveVpn {
     shutdown: watch::Sender<bool>,
     join: JoinHandle<anyhow::Result<()>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    watchdog: watchdog::Session,
 }
 
 impl ActiveVpn {
@@ -186,6 +190,8 @@ pub(crate) struct Inner {
 struct AppState {
     rt: Arc<tokio::runtime::Runtime>,
     inner: Arc<Mutex<Inner>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    watchdog_wake: Arc<std::sync::Condvar>,
 }
 
 #[derive(Serialize, Clone)]
@@ -315,11 +321,16 @@ fn can_install_connection(phase: VpnPhase, current_token: u64, my_token: u64) ->
     phase == VpnPhase::Connecting && current_token == my_token
 }
 
-/// The watchdog re-checks this under `Inner` after its lock-free health probes, so a
-/// user disconnect that landed meanwhile cancels the recovery instead of being undone.
+/// A disconnect followed by a fresh connect can leave us Connected again while
+/// a probe for the previous tunnel is still running.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn should_start_watchdog_recovery(phase: VpnPhase, has_vpn: bool) -> bool {
-    phase == VpnPhase::Connected && has_vpn
+fn should_start_watchdog_recovery(
+    phase: VpnPhase,
+    has_vpn: bool,
+    current_token: u64,
+    probed_token: u64,
+) -> bool {
+    phase == VpnPhase::Connected && has_vpn && current_token == probed_token
 }
 
 /// Лок состояния, переживающий отравление мьютекса.
@@ -785,21 +796,6 @@ fn probe_local_http_health(http_port: u16) -> bool {
     probe_http_status(http_port, req.as_bytes(), Duration::from_secs(2))
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn probe_tunnel_end_to_end(http_port: u16) -> bool {
-    // CONNECT is acknowledged only after the exit has opened the destination.
-    probe_http_status(
-        http_port,
-        b"CONNECT connectivitycheck.gstatic.com:443 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com:443\r\n\r\n",
-        Duration::from_secs(8),
-    )
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn tunnel_is_healthy(http_port: u16) -> bool {
-    probe_local_http_health(http_port) && probe_tunnel_end_to_end(http_port)
-}
-
 /// Backoff for repeated recovery attempts: 2s → 5s → 10s → 20s → 30s (capped),
 /// on top of the watchdog's own 12 s tick.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -849,180 +845,6 @@ fn fail_fd_exhaustion_recovery(state: &AppState, app: &AppHandle, detail: &str) 
     drop(g);
     let snap = snapshot_from_state(app, state);
     let _ = app.emit("vpn-state", &snap);
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn spawn_tunnel_recovery_watch(app: AppHandle, state: AppState) {
-    std::thread::spawn(move || {
-        let mut retry_backoff = Duration::from_secs(0);
-        loop {
-            let tick_started = Instant::now();
-            std::thread::sleep(Duration::from_secs(12));
-            let slept = tick_started.elapsed();
-            let likely_wake = slept > Duration::from_secs(20);
-
-            // Two cases matter: a live session to health-check, and a recovery that
-            // has not succeeded yet. The latter used to be dropped entirely — after a
-            // failed post-wake reconnect the phase is Idle, so the watchdog skipped
-            // every later tick and never tried again, leaving the system proxy
-            // pointing at a local port with nothing behind it (no traffic at all).
-            enum Tick {
-                Check { http_port: u16, client_dead: bool },
-                Retry,
-            }
-            let tick = {
-                let g = match state.inner.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                match g.phase {
-                    VpnPhase::Connected => g.vpn.as_ref().map(|vpn| Tick::Check {
-                        http_port: g.cfg.local_http_port,
-                        client_dead: vpn.join.is_finished(),
-                    }),
-                    VpnPhase::Idle if g.recovery_pending => Some(Tick::Retry),
-                    _ => None,
-                }
-            };
-            let Some(tick) = tick else {
-                retry_backoff = Duration::from_secs(0);
-                continue;
-            };
-
-            if let Tick::Retry = tick {
-                // Keep trying to restore the tunnel; the proxy stays applied
-                // (fail-closed) so nothing leaks around the VPN meanwhile.
-                if retry_backoff > Duration::from_secs(0) {
-                    std::thread::sleep(retry_backoff);
-                }
-                // An explicit user disconnect clears recovery_pending while we slept:
-                // never resurrect the tunnel against that decision.
-                if !lock_inner(&state.inner).recovery_pending {
-                    retry_backoff = Duration::from_secs(0);
-                    continue;
-                }
-                match connect_inner(&state, &app) {
-                    Ok(()) => {
-                        retry_backoff = Duration::from_secs(0);
-                        info!(
-                            target: "bibavpn_desktop",
-                            "туннель восстановлен после сна/смены сети"
-                        );
-                    }
-                    Err(e) => {
-                        if is_fd_exhaustion_message(&e) {
-                            fail_fd_exhaustion_recovery(&state, &app, &e);
-                            retry_backoff = Duration::from_secs(0);
-                            continue;
-                        }
-                        retry_backoff = next_recovery_backoff(retry_backoff);
-                        warn!(
-                            target: "bibavpn_desktop",
-                            backoff_secs = retry_backoff.as_secs(),
-                            "автовосстановление VPN не удалось: {e}"
-                        );
-                        let mut g = match state.inner.lock() {
-                            Ok(g) => g,
-                            Err(p) => p.into_inner(),
-                        };
-                        g.last_error =
-                            Some(format!("Нет связи с сервером, переподключение… ({e})"));
-                        bump_epoch(&mut g);
-                        drop(g);
-                        let snap = snapshot_from_state(&app, &state);
-                        let _ = app.emit("vpn-state", &snap);
-                    }
-                }
-                continue;
-            }
-
-            let Tick::Check {
-                http_port,
-                client_dead,
-            } = tick
-            else {
-                continue;
-            };
-            if client_dead {
-                warn!(
-                    target: "bibavpn_desktop",
-                    "VPN-клиент завершился неожиданно — переподключение"
-                );
-            } else if !likely_wake && tunnel_is_healthy(http_port) {
-                continue;
-            } else if !likely_wake {
-                std::thread::sleep(Duration::from_secs(2));
-                if tunnel_is_healthy(http_port) {
-                    continue;
-                }
-                warn!(
-                    target: "bibavpn_desktop",
-                    "туннель недоступен после сна или сбоя — переподключение VPN"
-                );
-            } else {
-                warn!(
-                    target: "bibavpn_desktop",
-                    "пробуждение системы — проверка туннеля и прокси"
-                );
-                if tunnel_is_healthy(http_port) {
-                    continue;
-                }
-            }
-            // Mark the recovery *before* tearing the tunnel down: if the reconnect
-            // below fails, later ticks must keep retrying (the system proxy stays
-            // applied, so without a retry the user is left with no traffic at all).
-            //
-            // Re-check under the lock: the health probes above run without `Inner`, so
-            // the user may have disconnected (or reconnected) meanwhile. Without this
-            // the watchdog resurrected a tunnel the user had just switched off.
-            let began = {
-                let mut g = lock_inner(&state.inner);
-                if should_start_watchdog_recovery(g.phase, g.vpn.is_some()) {
-                    g.recovery_pending = true;
-                    true
-                } else {
-                    false
-                }
-            };
-            if !began {
-                retry_backoff = Duration::from_secs(0);
-                continue;
-            }
-            disconnect_inner(&state, &app, false);
-            // disconnect_inner only keeps recovery_pending for the watchdog path
-            // (`restore_system_proxy == false`); a racing explicit disconnect clears it.
-            if !lock_inner(&state.inner).recovery_pending {
-                retry_backoff = Duration::from_secs(0);
-                continue;
-            }
-            if let Err(e) = connect_inner(&state, &app) {
-                if is_fd_exhaustion_message(&e) {
-                    fail_fd_exhaustion_recovery(&state, &app, &e);
-                    retry_backoff = Duration::from_secs(0);
-                    continue;
-                }
-                retry_backoff = next_recovery_backoff(retry_backoff);
-                warn!(
-                    target: "bibavpn_desktop",
-                    backoff_secs = retry_backoff.as_secs(),
-                    "автовосстановление VPN: {e}"
-                );
-                let mut g = match state.inner.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                g.last_error = Some(format!("Нет связи с сервером, переподключение… ({e})"));
-                bump_epoch(&mut g);
-                drop(g);
-                let snap = snapshot_from_state(&app, &state);
-                let _ = app.emit("vpn-state", &snap);
-            } else {
-                retry_backoff = Duration::from_secs(0);
-                let snap = snapshot_from_state(&app, &state);
-                let _ = app.emit("vpn-state", &snap);
-            }
-        }
-    });
 }
 
 /// Подключение из трея — тоже вне главного потока.
@@ -1176,7 +998,13 @@ fn disconnect_inner(state: &AppState, app: &AppHandle, restore_system_proxy: boo
         // lock + UI-поток).
         let (backup, vpn) = {
             let mut g = state.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if g.phase == VpnPhase::Disconnecting {
+            // An explicit stop (including Exit) must still take the proxy backup
+            // while a watchdog stop is waiting for the local client to finish.
+            if g.phase == VpnPhase::Disconnecting && !(restore_system_proxy && g.recovery_pending) {
+                return;
+            }
+            // The user may already have stopped or replaced the probed tunnel.
+            if !restore_system_proxy && !g.recovery_pending {
                 return;
             }
             g.phase = VpnPhase::Disconnecting;
@@ -1214,6 +1042,10 @@ fn disconnect_inner(state: &AppState, app: &AppHandle, restore_system_proxy: boo
         // Фаза 3 (под Mutex): только фиксация результата.
         let tray_cfg = {
             let mut g = lock_inner(&state.inner);
+            // If a user stop took over, only that stop can publish Idle.
+            if !restore_system_proxy && !g.recovery_pending {
+                return;
+            }
             if let Some(e) = pending_error {
                 g.last_error = Some(e);
             }
@@ -1499,14 +1331,12 @@ mod connect_install_tests {
 
     #[test]
     fn only_a_live_connected_tunnel_starts_recovery() {
-        assert!(should_start_watchdog_recovery(VpnPhase::Connected, true));
-        // User disconnected while the health probe ran without the lock.
-        assert!(!should_start_watchdog_recovery(VpnPhase::Idle, false));
-        assert!(!should_start_watchdog_recovery(
-            VpnPhase::Disconnecting,
-            false
-        ));
-        assert!(!should_start_watchdog_recovery(VpnPhase::Connected, false));
+        use VpnPhase::{Connected, Disconnecting, Idle};
+        assert!(should_start_watchdog_recovery(Connected, true, 7, 7));
+        assert!(!should_start_watchdog_recovery(Idle, false, 7, 7));
+        assert!(!should_start_watchdog_recovery(Disconnecting, false, 7, 7));
+        assert!(!should_start_watchdog_recovery(Connected, false, 7, 7));
+        assert!(!should_start_watchdog_recovery(Connected, true, 8, 7));
     }
 
     #[test]
@@ -1618,7 +1448,11 @@ fn connect_inner(state: &AppState, app: &AppHandle) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(300));
         }
     }
+    connect_desktop(state, app, false)
+}
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn connect_desktop(state: &AppState, app: &AppHandle, recovering: bool) -> Result<(), String> {
     // Охрану создаём до захвата мьютекса: её Drop сам лочит state.inner, поэтому
     // создание внутри блока с живым MutexGuard дало бы самоблокировку.
     let mut phase_guard = ConnectingPhaseGuard::new(&state.inner);
@@ -1628,6 +1462,11 @@ fn connect_inner(state: &AppState, app: &AppHandle) -> Result<(), String> {
         // the disk write: the UI polls state on every tick.
         let _io = config_io_guard();
         let mut g = lock_inner(&state.inner);
+        // Check under the same lock as the transition to Connecting. A stale
+        // watchdog retry must never disconnect or supersede a user session.
+        if recovering && (!g.recovery_pending || g.phase != VpnPhase::Idle) {
+            return Ok(());
+        }
         match g.phase {
             VpnPhase::Connecting => {
                 return Err("Подключение уже выполняется.".into());
@@ -1794,6 +1633,7 @@ fn connect_inner(state: &AppState, app: &AppHandle) -> Result<(), String> {
     let mut pending_vpn = Some(ActiveVpn {
         shutdown: shutdown_tx,
         join,
+        watchdog: watchdog::Session::new(http_port),
     });
     let mut backup = Some(backup);
     let installed = {
@@ -1832,6 +1672,7 @@ fn connect_inner(state: &AppState, app: &AppHandle) -> Result<(), String> {
         }
         return Err("Подключение отменено: VPN отключён пользователем.".into());
     }
+    state.watchdog_wake.notify_one();
     let tray_cfg = lock_inner(&state.inner).cfg.clone();
     // Не под `Inner`: см. фазу 3 в `disconnect_inner` — tray API ждёт главный поток.
     sync_tray_tooltip_i18n(app, true, &tray_cfg);
@@ -2528,6 +2369,8 @@ pub fn run() -> anyhow::Result<()> {
 
     let state = AppState {
         rt: rt.clone(),
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        watchdog_wake: Arc::default(),
         inner: Arc::new(Mutex::new(Inner {
             cfg,
             proxy_backup: None,
@@ -2642,7 +2485,7 @@ pub fn run() -> anyhow::Result<()> {
                     })
                     .build(app)?;
 
-                spawn_tunnel_recovery_watch(
+                watchdog::spawn(
                     app.handle().clone(),
                     Clone::clone(&*app.state::<AppState>()),
                 );
@@ -2781,6 +2624,8 @@ mod deeplink_tests {
         };
         let state = AppState {
             rt: Arc::new(tokio::runtime::Runtime::new().unwrap()),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            watchdog_wake: Arc::default(),
             inner: Arc::new(Mutex::new(Inner {
                 cfg: SavedConfig::default(),
                 proxy_backup: None,
@@ -2835,6 +2680,8 @@ mod snapshot_assemble_tests {
     fn test_state(inner: Inner) -> AppState {
         AppState {
             rt: Arc::new(tokio::runtime::Runtime::new().expect("runtime")),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            watchdog_wake: Arc::default(),
             inner: Arc::new(Mutex::new(inner)),
         }
     }
@@ -3137,6 +2984,8 @@ mod snapshot_assemble_tests {
             vpn: Some(super::ActiveVpn {
                 shutdown: shutdown_tx,
                 join,
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                watchdog: super::watchdog::Session::new(18080),
             }),
             tunnel_server: Some("203.0.113.1:8443".into()),
             last_error: None,
