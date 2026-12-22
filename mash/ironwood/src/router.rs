@@ -262,6 +262,10 @@ pub(crate) struct Router {
     pub last_refresh: Instant,
     pub last_status_log: Instant,
 
+    /// Earliest pending discovery deadline. A stale deadline costs at most one
+    /// extra pass after recovery, without scanning every rumor on each packet.
+    pub next_path_retry: Option<Instant>,
+
     // Config
     pub router_refresh: Duration,
     pub router_timeout: Duration,
@@ -296,6 +300,7 @@ impl Router {
             do_root2: true,
             last_refresh: Instant::now(),
             last_status_log: Instant::now(),
+            next_path_retry: None,
             router_refresh: config.router_refresh,
             router_timeout: config.router_timeout,
             path_timeout: config.path_timeout,
@@ -308,7 +313,7 @@ impl Router {
     // Maintenance
     // -----------------------------------------------------------------------
 
-    /// Periodic maintenance (called every ~1 second).
+    /// Periodic maintenance, also triggered by topology changes and pending lookups.
     /// Returns a list of actions to execute.
     pub fn do_maintenance(&mut self) -> Vec<RouterAction> {
         let mut actions = Vec::new();
@@ -346,18 +351,12 @@ impl Router {
         actions.extend(self.send_announces());
         actions.extend(self.blooms_maintenance());
         self.pathfinder.cleanup_expired(self.path_timeout);
-        // Retry any rumor still waiting on a path — its reactive lookup may have
-        // been lost during convergence and nothing else re-sends it. Throttle each
-        // retry by `path_throttle` (via the rumor's own timers, since a pure rumor
-        // has no `paths` entry for `do_send_lookup`'s path-level throttle to catch)
-        // without extending the rumor's lifetime.
+        // Rebuild the earliest deadline only during maintenance. Retries share
+        // the application throttle but leave each rumor's expiry unchanged.
+        self.next_path_retry = None;
         for dest in self.pathfinder.rumors_needing_retry() {
             let xform = self.blooms.x_key(&dest, &self.bloom_transform);
-            if self.pathfinder.should_throttle_rumor_retry(&xform, self.path_throttle) {
-                continue;
-            }
-            self.pathfinder.mark_rumor_retry(&xform);
-            actions.extend(self.do_send_lookup(&dest));
+            actions.extend(self.lookup_pending(&dest, &xform));
         }
         actions
     }
@@ -1175,6 +1174,10 @@ impl Router {
         // parse as a session message) and the lookup would never go out.
         if !tr.payload.is_empty() {
             if let Some(peer_id) = self.best_peer_for_key(&tr.dest) {
+                self.discard_pending(&tr.dest);
+                if let Some(info) = self.pathfinder.paths.get_mut(&tr.dest) {
+                    info.cached_traffic = None;
+                }
                 let self_key = self.crypto.public_key;
                 tr.path = self.cached_coords(&tr.dest);
                 tr.from = self.cached_coords(&self_key);
@@ -1193,17 +1196,17 @@ impl Router {
 
         // Use pathfinder to find path
         if let Some(path) = self.pathfinder.get_path(&tr.dest) {
-            tr.path = path.to_vec();
+            let path = path.to_vec();
+            if !tr.payload.is_empty() {
+                // Cache before adding coordinates: the payload is ref-counted and
+                // the routing headers will be rebuilt from the accepted notify.
+                if self.pathfinder.cache_traffic(&tr.dest, tr.clone()) {
+                    self.discard_pending(&tr.dest);
+                }
+            }
+            tr.path = path;
             let self_key = self.crypto.public_key;
             tr.from = self.cached_coords(&self_key);
-
-            // Only cache when the slot is empty (consumed by a path-notify).
-            // For a steady-state stream the path is stable so this runs at most
-            // once per path-notify event rather than once per packet.
-            if self.pathfinder.needs_traffic_cache(&tr.dest) {
-                let cached = tr.clone();
-                self.pathfinder.cache_traffic(&tr.dest, cached);
-            }
 
             return self.route_traffic(tr);
         }
@@ -1214,13 +1217,35 @@ impl Router {
         let xform = self.blooms.x_key(&dest, &self.bloom_transform);
         self.pathfinder.ensure_rumor(xform);
         self.pathfinder.cache_rumor_traffic(&xform, tr);
+        self.lookup_pending(&dest, &xform)
+    }
 
-        if !self.pathfinder.should_throttle_rumor(&xform, self.path_throttle) {
-            self.pathfinder.mark_rumor_sent(&xform);
-            return self.do_send_lookup(&dest);
+    /// A newly learned path or direct link can carry a newer write before a
+    /// signed reply arrives. The earlier discovery must not replay old data.
+    fn discard_pending(&mut self, dest: &PublicKey) {
+        if !self.pathfinder.rumors.is_empty() {
+            let xform = self.blooms.x_key(dest, &self.bloom_transform);
+            self.pathfinder.take_rumor_traffic(dest, &xform);
         }
+    }
 
-        Vec::new()
+    fn lookup_pending(&mut self, dest: &PublicKey, xform: &PublicKey) -> Vec<RouterAction> {
+        let actions = if self.pathfinder.should_throttle_rumor(xform, self.path_throttle) {
+            Vec::new()
+        } else {
+            self.pathfinder.mark_rumor_sent(xform);
+            self.do_send_lookup(dest)
+        };
+        // A zero throttle disables application throttling, not the actor's sleep.
+        let interval = self.path_throttle.max(Duration::from_millis(10));
+        let rumor = &self.pathfinder.rumors[xform];
+        if rumor.traffic.is_some() {
+            let last = rumor.send_time.max(self.pathfinder.paths.get(dest).map(|p| p.req_time));
+            if let Some(due) = last.and_then(|sent| sent.checked_add(interval)) {
+                self.next_path_retry = Some(self.next_path_retry.map_or(due, |old| old.min(due)));
+            }
+        }
+        actions
     }
 
     /// Route traffic to next hop or deliver locally.
@@ -1285,13 +1310,9 @@ impl Router {
     /// Force a path lookup for the given destination, bypassing the rumor throttle.
     pub fn force_lookup(&mut self, dest: PublicKey) -> Vec<RouterAction> {
         let xform = self.blooms.x_key(&dest, &self.bloom_transform);
-        // Reset rumor send_time so throttle doesn't suppress the send
-        if let Some(rumor) = self.pathfinder.rumors.get_mut(&xform) {
-            rumor.send_time = None;
-        } else {
-            self.pathfinder.ensure_rumor(xform);
-        }
-        self.do_send_lookup(&dest)
+        self.pathfinder.ensure_rumor(xform);
+        self.pathfinder.rumors.get_mut(&xform).unwrap().send_time = None;
+        self.lookup_pending(&dest, &xform)
     }
 
     fn handle_lookup_internal(&mut self,from_key: &PublicKey, lookup: &wire::PathLookup) -> Vec<RouterAction> {
@@ -1470,7 +1491,18 @@ impl Router {
             hex::encode(&broken.dest[..8]));
 
         self.pathfinder.handle_broken(&broken.dest);
-        if !self.pathfinder.should_throttle_lookup(&broken.dest, self.path_throttle) {
+        // Preserve one-shot sends even when the first lookup is throttled or
+        // lost. A subsequent write while broken replaces this pending packet.
+        let cached = self.pathfinder.paths.get_mut(&broken.dest)
+            .and_then(|info| info.cached_traffic.take());
+        if let Some(packet) = cached {
+            let xform = self.blooms.x_key(&broken.dest, &self.bloom_transform);
+            self.pathfinder.ensure_rumor(xform);
+            if self.pathfinder.rumors[&xform].traffic.as_ref().is_none_or(|tr| tr.payload.is_empty()) {
+                self.pathfinder.cache_rumor_traffic(&xform, packet);
+            }
+            actions.extend(self.lookup_pending(&broken.dest, &xform));
+        } else {
             actions.extend(self.do_send_lookup(&broken.dest));
         }
 
@@ -1623,6 +1655,65 @@ mod tests {
         assert!(ann.check());
         assert!(router.update(&ann));
         assert!(router.infos.contains_key(&crypto2.public_key));
+    }
+
+    #[test]
+    fn recovery_uses_latest_write_before_and_after_break() {
+        use crate::traffic::TrafficPacket;
+
+        let mut router = make_router();
+        router.become_root();
+        let source = router.crypto.public_key;
+        let hop = [2; 32];
+        let dest = [3; 32];
+        add_test_peer(&mut router, hop, 1);
+        set_info(&mut router, hop, source);
+        router.infos.get_mut(&hop).unwrap().port = 1;
+        router.pathfinder.learn_path_from_traffic(&dest, &[1, 2]);
+
+        for tag in [1, 2] {
+            let actions = router.send_traffic(TrafficPacket::new(source, dest, vec![tag]));
+            let [RouterAction::SendTraffic { traffic, .. }] = actions.as_slice() else {
+                panic!("working route should forward traffic");
+            };
+            let cached = router.pathfinder.paths[&dest].cached_traffic.as_ref().unwrap();
+            assert_eq!(cached.payload[0], tag);
+            assert_eq!(cached.payload.as_ptr(), traffic.payload.as_ptr());
+        }
+        router.handle_broken(&wire::PathBroken {
+            source, dest, path: vec![], watermark: u64::MAX,
+        });
+        assert_eq!(router.pathfinder.rumors[&dest].traffic.as_ref().unwrap().payload[0], 2);
+        assert!(router.next_path_retry.is_some());
+        for tag in [3, 4] {
+            router.send_traffic(TrafficPacket::new(source, dest, vec![tag]));
+        }
+        router.send_traffic(TrafficPacket::new(source, dest, vec![]));
+        let (accepted, packet) = router.pathfinder.accept_notify(
+            dest, dest, 1, vec![1, 2], router.path_timeout,
+        );
+        assert!(accepted);
+        assert_eq!(packet.unwrap().payload[0], 4);
+        router.do_maintenance();
+        assert!(router.next_path_retry.is_none());
+    }
+
+    #[test]
+    fn discovery_deadline_is_stable_across_early_maintenance_and_expires() {
+        let mut router = make_router();
+        router.do_maintenance();
+        assert!(router.next_path_retry.is_none());
+        let dest = [4; 32];
+        router.send_traffic(crate::traffic::TrafficPacket::new(router.crypto.public_key, dest, vec![1]));
+        let sent = router.pathfinder.rumors[&dest].send_time.unwrap();
+        router.do_maintenance();
+        assert_eq!(router.next_path_retry, Some(sent + router.path_throttle));
+        router.pathfinder.rumors.get_mut(&dest).unwrap().send_time = Some(sent - router.path_throttle);
+        router.do_maintenance();
+        assert!(router.pathfinder.rumors[&dest].send_time.unwrap() >= sent);
+        router.pathfinder.rumors.get_mut(&dest).unwrap().last_write -= router.path_timeout;
+        router.do_maintenance();
+        assert!(router.next_path_retry.is_none());
     }
 
     /// Add a peer with the given key and return its PeerId.

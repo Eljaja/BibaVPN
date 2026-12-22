@@ -2,7 +2,7 @@
 //!
 //! Each peer connection spawns two tokio tasks:
 //! - **Reader task**: reads frames from the connection, sends messages to the
-//!   router actor via `RouterHandle` (fire-and-forget, never blocks).
+//!   router actor via a bounded FIFO with backpressure.
 //! - **Writer task**: receives outbound frames via an mpsc channel,
 //!   writes them with buffered I/O, manages keepalive and deadlines.
 
@@ -169,26 +169,28 @@ impl Peers {
         }
     }
 
-    /// Send a message to a specific peer.
-    pub async fn send_to_peer(&self, peer_id: PeerId, msg: PeerMessage) -> bool {
-        for peers in self.handles.values() {
-            if let Some(handle) = peers.get(&peer_id) {
-                // Use try_send to avoid blocking dispatch_actions
-                match handle.tx.try_send(msg) {
-                    Ok(_) => return true,
-                    Err(mpsc::error::TrySendError::Full(msg)) => {
-                        // Channel full - spawn background task
-                        let tx = handle.tx.clone();
-                        tokio::spawn(async move {
-                            let _ = tx.send(msg).await;
-                        });
-                        return true;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return false,
-                }
-            }
+    /// Never wait for the writer from inside the router actor. Reserve the last
+    /// eighth of its FIFO for tree and link state. Discovery requests and replies
+    /// can be retried, but losing a tree update can leave the link out of sync.
+    fn send_frame(&self, peer_id: PeerId, frame: Vec<u8>) -> bool {
+        let Some(handle) = self.get_handle(peer_id) else { return false };
+        if handle.cancel.is_cancelled() {
+            return false;
         }
-        false
+        if handle.tx.capacity() <= handle.tx.max_capacity() / 8
+            && matches!(peek_frame_type(&frame), Some(wire::PacketType::ProtoPathLookup | wire::PacketType::ProtoPathNotify))
+        {
+            return false;
+        }
+        match handle.tx.try_send(PeerMessage::SendFrame(frame)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(peer_id, "peer control queue exhausted, closing out-of-sync link");
+                handle.cancel.cancel();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     /// Get a reference to a peer handle by ID.
@@ -373,8 +375,16 @@ fn age_of(t: &Option<std::time::Instant>) -> String {
     }
 }
 
+/// One queued frame already answers the peer. Keep bursts of reactive keepalives
+/// from using the capacity needed for ordered routing updates.
+fn schedule_keepalive(tx: &mpsc::Sender<PeerMessage>) {
+    if tx.capacity() == tx.max_capacity() {
+        let _ = tx.try_send(PeerMessage::ScheduleKeepalive);
+    }
+}
+
 /// The peer reader task. Reads frames from the connection and dispatches
-/// messages to the router via the shared mutex.
+/// messages to the router in receive order.
 /// Returns Ok(()) for clean shutdown, Err with disconnect reason otherwise.
 /// Shared peer timeout state between writer and reader.
 /// Writer sets the deadline when it sends a non-keepalive frame.
@@ -460,7 +470,7 @@ pub(crate) async fn peer_reader(
                         // comes when TCP finally delivers what we sent earlier.
                         // It does keep us visibly alive from the peer's side, so
                         // it does not tear the link down while we are waiting.
-                        let _ = writer_tx.try_send(PeerMessage::ScheduleKeepalive);
+                        schedule_keepalive(&writer_tx);
                         tracing::debug!("peer_reader[{}]: no reply from {:02x?} in {}ms, probe {}/{}",
                             peer_id, hex::encode(&peer_key[..8]), peer_timeout.as_millis(),
                             probes_sent, peer_probe_count);
@@ -531,14 +541,8 @@ pub(crate) async fn peer_reader(
         tracing::debug!("peer_reader[{}]: received {:?} frame, {} bytes payload", peer_id, ptype, payload.len());
         last_recv_type = Some(ptype);
 
-        // Track whether we should schedule a keepalive response
-        let should_schedule_keepalive = !matches!(ptype, wire::PacketType::Dummy | wire::PacketType::KeepAlive);
-
-        // Dispatch based on message type
-        match ptype {
-            wire::PacketType::Dummy | wire::PacketType::KeepAlive => {
-                // No-op, just resets deadline
-            }
+        let msg = match ptype {
+            wire::PacketType::Dummy | wire::PacketType::KeepAlive => continue,
             wire::PacketType::ProtoSigReq => {
                 let mut r = wire::WireReader::new(payload);
                 let req = match wire::SigReq::decode(&mut r) {
@@ -548,7 +552,7 @@ pub(crate) async fn peer_reader(
                         break;
                     },
                 };
-                router.send(RouterMsg::HandleRequest { peer_id, peer_key, req });
+                RouterMsg::HandleRequest { peer_id, peer_key, req }
             }
             wire::PacketType::ProtoSigRes => {
                 let mut r = wire::WireReader::new(payload);
@@ -570,7 +574,7 @@ pub(crate) async fn peer_reader(
                     .unwrap()
                     .map(|t| t.elapsed())
                     .unwrap_or(Duration::ZERO);
-                router.send(RouterMsg::HandleResponse { peer_id, key: peer_key, res, rtt });
+                RouterMsg::HandleResponse { peer_id, key: peer_key, res, rtt }
             }
             wire::PacketType::ProtoAnnounce => {
                 let ann = match wire::Announce::decode(payload) {
@@ -585,7 +589,7 @@ pub(crate) async fn peer_reader(
                     disconnect_reason = Some(Error::BadMessage);
                     break;
                 }
-                router.send(RouterMsg::HandleAnnounce { peer_id, peer_key, ann: router_ann });
+                RouterMsg::HandleAnnounce { peer_id, peer_key, ann: router_ann }
             }
             wire::PacketType::ProtoBloomFilter => {
                 let raw = match wire::decode_bloom(payload) {
@@ -596,7 +600,7 @@ pub(crate) async fn peer_reader(
                     },
                 };
                 let filter = BloomFilter::from_raw(raw);
-                router.send(RouterMsg::HandleBloom { peer_key, filter });
+                RouterMsg::HandleBloom { peer_key, filter }
             }
             wire::PacketType::ProtoPathLookup => {
                 let lookup = match wire::PathLookup::decode(payload) {
@@ -606,7 +610,7 @@ pub(crate) async fn peer_reader(
                         break;
                     },
                 };
-                router.send(RouterMsg::HandleLookup { peer_key, lookup });
+                RouterMsg::HandleLookup { peer_key, lookup }
             }
             wire::PacketType::ProtoPathNotify => {
                 let notify = match wire::PathNotify::decode(payload) {
@@ -616,7 +620,7 @@ pub(crate) async fn peer_reader(
                         break;
                     },
                 };
-                router.send(RouterMsg::HandleNotify { peer_key, notify });
+                RouterMsg::HandleNotify { peer_key, notify }
             }
             wire::PacketType::ProtoPathBroken => {
                 let broken = match wire::PathBroken::decode(payload) {
@@ -626,7 +630,7 @@ pub(crate) async fn peer_reader(
                         break;
                     },
                 };
-                router.send(RouterMsg::HandleBroken { broken });
+                RouterMsg::HandleBroken { broken }
             }
             wire::PacketType::Traffic => {
                 let tr = match wire::Traffic::decode(payload) {
@@ -642,19 +646,17 @@ pub(crate) async fn peer_reader(
                     source: tr.source,
                     dest: tr.dest,
                     watermark: tr.watermark,
-                    payload: tr.payload,
+                    payload: tr.payload.into(),
                 };
-                router.send(RouterMsg::HandleTraffic { traffic });
+                RouterMsg::HandleTraffic { traffic }
             }
-        }
+        };
 
-        // After processing non-keepalive traffic, schedule a keepalive response.
-        // Use try_send (non-blocking): if the writer channel is full the peer is
-        // already actively receiving frames, so a keepalive isn't urgent, and we
-        // must not stall the reader waiting for channel space.
-        if should_schedule_keepalive {
-            let _ = writer_tx.try_send(PeerMessage::ScheduleKeepalive);
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            result = router.send(msg) => if result.is_err() { break },
         }
+        schedule_keepalive(&writer_tx);
     }
 
     // Peer disconnected — remove from router and peers
@@ -668,7 +670,7 @@ pub(crate) async fn peer_reader(
             .unwrap_or(0);
         drop(peers_lock);
 
-        router.send(RouterMsg::RemovePeer { peer_id, key: peer_key, port });
+        let _ = router.send(RouterMsg::RemovePeer { peer_id, key: peer_key, port }).await;
 
         let mut peers_lock = peers.lock().await;
         peers_lock.remove_peer(peer_id, &peer_key);
@@ -1077,7 +1079,7 @@ pub(crate) async fn peer_writer(
 
     // Remove the stale peer from the router and peer manager.
     {
-        router.send(RouterMsg::RemovePeer { peer_id, key: peer_key, port });
+        let _ = router.send(RouterMsg::RemovePeer { peer_id, key: peer_key, port }).await;
 
         let mut peers_guard = peers.lock().await;
         peers_guard.remove_peer(peer_id, &peer_key);
@@ -1146,11 +1148,55 @@ pub(crate) async fn dispatch_actions(
     if !frame_batch.is_empty() {
         let peers_lock = peers.lock().await;
         for (peer_id, frame) in frame_batch {
-            let _ = peers_lock.send_to_peer(peer_id, PeerMessage::SendFrame(frame)).await;
+            peers_lock.send_frame(peer_id, frame);
         }
         drop(peers_lock);
     }
 
     // Send traffic in one lock acquisition.
     send_traffic_to_peers_batch(peers, traffic_batch).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_peer_preserves_order_and_reserves_link_control_capacity() {
+        let mut peers = Peers::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = peers.allocate_peer([1; 32], 0, tx, CancellationToken::new(), 1500);
+        let lookup = |tag| wire::encode_frame(wire::PacketType::ProtoPathLookup, &[tag]);
+        let control = wire::encode_frame(wire::PacketType::ProtoSigReq, &[8]);
+        for tag in 1..=7 {
+            assert!(peers.send_frame(handle.id, lookup(tag)));
+            schedule_keepalive(&handle.tx);
+        }
+        assert!(!peers.send_frame(handle.id, lookup(99)));
+        assert!(peers.send_frame(handle.id, control.clone()));
+        assert!(!peers.send_frame(handle.id, lookup(100)));
+        assert!(!handle.cancel.is_cancelled());
+        for tag in 1..=7 {
+            let PeerMessage::SendFrame(frame) = rx.try_recv().unwrap() else { panic!() };
+            assert_eq!(frame, lookup(tag));
+        }
+        let PeerMessage::SendFrame(frame) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(frame, control);
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn exhausted_control_queue_cancels_only_its_peer() {
+        let mut peers = Peers::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let slow = peers.allocate_peer([1; 32], 0, tx, CancellationToken::new(), 1500);
+        let (tx, _other_rx) = mpsc::channel(1);
+        let other = peers.allocate_peer([2; 32], 0, tx, CancellationToken::new(), 1500);
+        let control = wire::encode_frame(wire::PacketType::ProtoAnnounce, &[]);
+        assert!(peers.send_frame(slow.id, control.clone()));
+        assert!(!peers.send_frame(slow.id, control.clone()));
+        assert!(slow.cancel.is_cancelled());
+        assert!(peers.send_frame(other.id, control));
+        assert!(!other.cancel.is_cancelled());
+    }
 }

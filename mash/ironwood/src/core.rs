@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -97,11 +97,6 @@ pub(crate) enum RouterMsg {
         dest: PublicKey,
     },
 
-    /// External nudge to force an immediate router refresh / re-announce.
-    /// Triggered by Android's AlarmManager during Doze so the mesh doesn't
-    /// expire our tree info during long suspend windows.
-    ForceRefresh,
-
     // --- Queries (with oneshot reply) ---
     ForceLookup {
         dest: PublicKey,
@@ -139,34 +134,16 @@ pub(crate) enum RouterMsg {
 // RouterHandle — cloneable sender for the router actor
 // ---------------------------------------------------------------------------
 
-/// A cloneable handle to the router actor. Send messages via `send()` (fire-
-/// and-forget) or the `query_*()` async methods (with reply).
+/// A cloneable handle to the router actor. Producers wait for capacity in FIFO order.
 #[derive(Clone)]
 pub(crate) struct RouterHandle {
     tx: mpsc::Sender<RouterMsg>,
 }
 
 impl RouterHandle {
-    /// Fire-and-forget: enqueue a message to the router actor.
-    /// Never blocks the caller — if the channel is full, spawns a background task.
-    pub fn send(&self, msg: RouterMsg) {
-        match self.tx.try_send(msg) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(msg)) => {
-                let tx = self.tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send(msg).await;
-                });
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
-        }
-    }
-
-    /// Blocking send: wait until the message is enqueued.
-    /// Used for AddPeer where we must ensure registration completes before
-    /// spawning the peer reader.
-    pub async fn send_wait(&self, msg: RouterMsg) {
-        let _ = self.tx.send(msg).await;
+    /// Only producers await the router. The actor never waits for a peer writer.
+    pub async fn send(&self, msg: RouterMsg) -> Result<()> {
+        self.tx.send(msg).await.map_err(|_| Error::Closed)
     }
 
     // --- Query convenience methods ---
@@ -265,6 +242,7 @@ async fn router_actor(
     peers: Arc<Mutex<Peers>>,
     delivery_queue: Arc<DeliveryQueue>,
     path_notify_cb: Option<Arc<dyn Fn(PublicKey) + Send + Sync>>,
+    refresh: Arc<Notify>,
     cancel: CancellationToken,
 ) {
     // Coarse cadence for periodic housekeeping (60s status log, 4-min refresh,
@@ -288,15 +266,19 @@ async fn router_actor(
     let mut last_wall = std::time::SystemTime::now();
     const WALL_JUMP_THRESHOLD: Duration = Duration::from_secs(30);
 
-    // Deadline-driven maintenance: sleep until the next scheduled pass rather
-    // than ticking every second. Topology messages pull this forward (debounced);
-    // otherwise it runs on the coarse idle cadence.
+    // Topology changes and pending path discovery can pull housekeeping forward.
     let mut next_maint = tokio::time::Instant::now() + IDLE_MAINT_INTERVAL;
 
     loop {
+        let deadline = router.next_path_retry
+            .map_or(next_maint, |retry| next_maint.min(retry.into()));
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep_until(next_maint) => {
+            _ = refresh.notified() => {
+                router.force_refresh();
+                next_maint = tokio::time::Instant::now();
+            }
+            _ = tokio::time::sleep_until(deadline) => {
                 let wall_now = std::time::SystemTime::now();
                 if let Ok(elapsed) = wall_now.duration_since(last_wall) {
                     if elapsed >= WALL_JUMP_THRESHOLD {
@@ -416,15 +398,6 @@ async fn handle_router_msg(
             router.pathfinder.ensure_rumor(xform);
             let actions = router.send_traffic(TrafficPacket::new(our_key, dest, Vec::new()));
             dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
-        }
-        RouterMsg::ForceRefresh => {
-            router.force_refresh();
-            // Run a maintenance pass immediately so the SigReq cycle and
-            // re-announce go out without waiting for the next 1s tick.
-            let actions = router.do_maintenance();
-            if !actions.is_empty() {
-                dispatch_actions(actions, peers, delivery_queue, path_notify_cb).await;
-            }
         }
         RouterMsg::ForceLookup { dest, reply } => {
             let actions = router.force_lookup(dest);
@@ -574,6 +547,8 @@ pub struct PacketConnImpl {
     delivery_queue: Arc<DeliveryQueue>,
     /// Whether this PacketConn is closed.
     closed: AtomicBool,
+    /// Coalesce synchronous wake requests even when the actor queue is full.
+    refresh: Arc<Notify>,
     /// Cancellation token for background tasks.
     cancel: CancellationToken,
     /// Router actor task handle.
@@ -589,6 +564,7 @@ impl PacketConnImpl {
         let peers = Arc::new(Mutex::new(Peers::new()));
         let delivery_queue = DeliveryQueue::new(config.peer_max_message_size);
         let cancel = CancellationToken::new();
+        let refresh = Arc::new(Notify::new());
         let path_notify_cb = config.path_notify.clone();
 
         // Create router actor channel and spawn actor task
@@ -602,7 +578,7 @@ impl PacketConnImpl {
             let path_notify_cb = path_notify_cb.clone();
             tokio::spawn(router_actor(
                 router, router_rx, peers, delivery_queue,
-                path_notify_cb, cancel,
+                path_notify_cb, refresh.clone(), cancel,
             ))
         };
 
@@ -614,6 +590,7 @@ impl PacketConnImpl {
             peers,
             delivery_queue,
             closed: AtomicBool::new(false),
+            refresh,
             cancel,
             _actor_handle: actor_handle,
         }
@@ -649,7 +626,7 @@ impl crate::types::PacketConn for PacketConnImpl {
         }
 
         let traffic = TrafficPacket::new(self.pub_key, addr.0, buf.to_vec());
-        self.router_handle.send(RouterMsg::SendTraffic { traffic });
+        self.router_handle.send(RouterMsg::SendTraffic { traffic }).await?;
 
         Ok(buf.len())
     }
@@ -701,19 +678,17 @@ impl crate::types::PacketConn for PacketConnImpl {
         // This ensures the peer is in the router before the reader starts.
         let (done_tx, done_rx) = oneshot::channel();
         self.router_handle
-            .send_wait(RouterMsg::AddPeer {
+            .send(RouterMsg::AddPeer {
                 entry,
                 done: Some(done_tx),
             })
-            .await;
+            .await?;
         // Wait for the actor to process AddPeer and dispatch initial actions
-        let _ = done_rx.await;
+        done_rx.await.map_err(|_| Error::Closed)?;
 
-        // Send a keepalive as initial message
+        // The writer starts below. Never wait here for a slot that only it can free.
         let keepalive_frame = wire::encode_frame(wire::PacketType::KeepAlive, &[]);
-        let _ = writer_tx
-            .send(PeerMessage::SendFrame(keepalive_frame))
-            .await;
+        let _ = writer_tx.try_send(PeerMessage::SendFrame(keepalive_frame));
 
         // Shared deadline: writer arms it on non-keepalive sends;
         // reader clears it on any receive.
@@ -794,10 +769,10 @@ impl crate::types::PacketConn for PacketConnImpl {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        self.router_handle.send(RouterMsg::SendLookup {
+        let _ = self.router_handle.send(RouterMsg::SendLookup {
             our_key: self.pub_key,
             dest: target.0,
-        });
+        }).await;
     }
 
     async fn close(&self) -> Result<()> {
@@ -957,7 +932,7 @@ impl PacketConnImpl {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        self.router_handle.send(RouterMsg::ForceRefresh);
+        self.refresh.notify_one();
     }
 }
 
@@ -970,6 +945,56 @@ pub fn new_packet_conn(secret: SigningKey, config: Config) -> Arc<PacketConnImpl
 mod tests {
     use super::*;
     use rand::rngs::OsRng;
+
+    #[tokio::test]
+    async fn saturated_router_backpressures_in_order() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let router = RouterHandle { tx };
+        let packet = |tag| RouterMsg::SendTraffic {
+            traffic: TrafficPacket::new([1; 32], [2; 32], vec![tag]),
+        };
+        router.send(packet(1)).await.unwrap();
+        let second = router.send(packet(2));
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("a saturated queue must apply backpressure"),
+            _ = std::future::ready(()) => {}
+        }
+        let Some(RouterMsg::SendTraffic { traffic }) = rx.recv().await else { panic!() };
+        assert_eq!(traffic.payload[0], 1);
+        second.await.unwrap();
+        let Some(RouterMsg::SendTraffic { traffic }) = rx.recv().await else { panic!() };
+        assert_eq!(traffic.payload[0], 2);
+        drop(rx);
+        assert!(matches!(router.send(packet(3)).await, Err(Error::Closed)));
+    }
+
+    #[tokio::test]
+    async fn one_shot_lookup_retries_without_another_actor_message() {
+        use crate::types::PacketConn;
+
+        let dest = [3; 32];
+        let (tx, mut rx) = mpsc::channel(1);
+        let config = Config {
+            path_throttle: Duration::from_millis(40),
+            bloom_transform: Some(Arc::new(move |key| {
+                if key == dest {
+                    let _ = tx.try_send(());
+                }
+                key
+            })),
+            ..Config::default()
+        };
+        let conn = new_packet_conn(SigningKey::generate(&mut OsRng), config);
+        conn.write_to(b"one shot", &Addr(dest)).await.unwrap();
+        // The snapshot is a FIFO barrier. Discard notifications from the first
+        // lookup and wait for a new one with no incoming topology or traffic.
+        assert!(conn.get_debug_snapshot().await.pending_lookups[0].sent);
+        rx.try_recv().unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap(), Some(()));
+        conn.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn create_and_close() {
