@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Enables Crypto-Key Routing: IPv4/non-Ygg IPv6 tunneling via remote_subnets.
-ckr = []
+ckr = ["yggdrasil/ckr"]
 # Memory profiling with DHAT
 dhat-profiling = ["dep:dhat"]
 
@@ -28,13 +28,14 @@ yggdrasil = { path = "../yggdrasil", default-features = false }
 tokio = { version = "1", features = ["full"] }
 
 # Userspace IP/TCP/UDP stack
-smoltcp = { version = "0.11", features = [
+smoltcp = { version = "0.14", features = [
     "medium-ip",
     "proto-ipv4",
     "proto-ipv6",
     "proto-ipv6-fragmentation",
     "fragmentation-buffer-size-65536",
     "socket-tcp",
+    "socket-tcp-cubic",
     "socket-udp",
     "socket-icmp",
     "alloc",

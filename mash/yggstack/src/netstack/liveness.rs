@@ -1,4 +1,4 @@
-//! smoltcp 0.11 resets its remote timestamp on the first write to an empty
+//! smoltcp resets its remote timestamp on the first write to an empty
 //! send queue. Keep a separate receive deadline so local writes (including
 //! WebSocket pings) cannot extend the lifetime of a silent connection.
 
@@ -8,9 +8,7 @@ use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
-use smoltcp::wire::{
-    IpAddress, IpEndpoint, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, TcpRepr,
-};
+use smoltcp::wire::{IpAddress, IpEndpoint, TcpPacket, TcpRepr};
 
 use super::TCP_TIMEOUT;
 
@@ -51,11 +49,16 @@ impl TcpLiveness {
 
     pub(super) fn observe(
         &mut self,
-        packet: &[u8],
+        src: IpAddress,
+        dst: IpAddress,
+        tcp: TcpPacket<&[u8]>,
         sockets: &SocketSet,
         now: Instant,
     ) -> Option<Incoming<'_>> {
-        let (flow, tcp) = incoming_tcp(packet)?;
+        let flow = (
+            IpEndpoint::new(dst, tcp.dst_port()),
+            IpEndpoint::new(src, tcp.src_port()),
+        );
         let conn = self.connections.get_mut(&flow)?;
         // Batched packets share a timestamp. Only the first valid segment
         // for each connection can advance its deadline in this poll.
@@ -68,14 +71,7 @@ impl TcpLiveness {
         // Validate those short ACKs here. For data, use smoltcp's own queue
         // progress below instead of checksumming the payload twice.
         if tcp.payload().is_empty() {
-            let (local, remote) = flow;
-            TcpRepr::parse(
-                &tcp,
-                &remote.addr,
-                &local.addr,
-                &ChecksumCapabilities::default(),
-            )
-            .ok()?;
+            TcpRepr::parse(&tcp, &src, &dst, &ChecksumCapabilities::default()).ok()?;
             conn.last_rx = Some(now);
             return None;
         }
@@ -120,42 +116,4 @@ impl Incoming<'_> {
             self.conn.last_rx = Some(now);
         }
     }
-}
-
-fn incoming_tcp(packet: &[u8]) -> Option<(Flow, TcpPacket<&[u8]>)> {
-    let (src, dst, payload) = match packet.first()? >> 4 {
-        6 => {
-            let ip = Ipv6Packet::new_checked(packet).ok()?;
-            if ip.next_header() != IpProtocol::Tcp {
-                return None;
-            }
-            (
-                IpAddress::Ipv6(ip.src_addr()),
-                IpAddress::Ipv6(ip.dst_addr()),
-                ip.payload(),
-            )
-        }
-        4 => {
-            let ip = Ipv4Packet::new_checked(packet).ok()?;
-            if ip.next_header() != IpProtocol::Tcp
-                || !ip.verify_checksum()
-                || ip.frag_offset() != 0
-                || ip.more_frags()
-            {
-                return None;
-            }
-            (
-                IpAddress::Ipv4(ip.src_addr()),
-                IpAddress::Ipv4(ip.dst_addr()),
-                ip.payload(),
-            )
-        }
-        _ => return None,
-    };
-    let tcp = TcpPacket::new_checked(payload).ok()?;
-    let flow = (
-        IpEndpoint::new(dst, tcp.dst_port()),
-        IpEndpoint::new(src, tcp.src_port()),
-    );
-    Some((flow, tcp))
 }

@@ -1,6 +1,6 @@
 //! IPv6 Fragment Extension Header reassembly.
 //!
-//! smoltcp (0.11) does not reassemble IPv6 fragments for `Medium::Ip`.
+//! smoltcp does not reassemble IPv6 fragments for `Medium::Ip`.
 //! We reassemble them ourselves before feeding packets to smoltcp.
 //!
 //! RFC 2460 / RFC 8200 IPv6 Fragment Header layout (after IPv6 header):
