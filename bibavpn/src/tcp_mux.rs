@@ -276,6 +276,10 @@ impl TcpMuxSessionPool {
     /// Ties rotate. A full healthy fallback keeps admission errors distinct from a dead pool.
     /// This snapshot does not reserve capacity; `open_stream` remains the admission authority.
     pub async fn pick(&self) -> Option<TcpMuxClientHandle> {
+        self.pick_excluding(&[]).await.map(|(_, handle)| handle)
+    }
+
+    pub(crate) async fn pick_excluding(&self, excluded: &[u64]) -> Option<(u64, TcpMuxClientHandle)> {
         let g = self.sessions.lock().await;
         let n = g.len();
         if n == 0 {
@@ -283,10 +287,11 @@ impl TcpMuxSessionPool {
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         (0..n)
-            .map(|offset| &g[(start + offset) % n].1)
-            .filter_map(|handle| handle.endpoint.load().map(|load| (load, handle)))
+            .map(|offset| &g[(start + offset) % n])
+            .filter(|(id, _)| !excluded.contains(id))
+            .filter_map(|entry| entry.1.endpoint.load().map(|load| (load, entry)))
             .min_by_key(|(load, _)| *load)
-            .map(|(_, handle)| handle.clone())
+            .map(|(_, entry)| entry.clone())
     }
 }
 

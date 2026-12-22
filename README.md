@@ -112,7 +112,8 @@ Match the token, PSK, WebSocket path (default `/ws`) and protocol domain (defaul
 | Setting | Options |
 | :--- | :--- |
 | Parallel sessions | `--ws-parallel` from `1` to `4`. Missing sessions reconnect in the background while others serve traffic. |
-| TCP mux receive window | Omit for automatic growth from 2 to 4 MiB with compatible peers. Set `--mux-window-mib` to `1`, `2`, `3` or `4` for a fixed window on that endpoint. Larger windows leave room for fewer streams within the 64 MiB session budget. |
+| Connection recovery | `--ws-ping-secs` enables detection of silent mux sessions after three intervals (minimum 5 seconds). Set it to `0` to disable pings and silence detection. A TCP tunnel setup attempt can take up to 15 seconds. |
+| TCP mux receive window | Omit for automatic growth from 2 to 4 MiB with compatible peers. Set `--mux-window-mib` to `1`, `2`, `3` or `4` for a fixed window on that endpoint. The client reserves 64 MiB per session. The server allows another 8 MiB for streams finishing writes. |
 | TLS | `--fingerprint`, `--tls-stack`, `--pin-cert` |
 | Padding and timing | `--stealth-profile`, `--pad-mode`, `--max-pad`, `--ws-jitter-min-ms`, `--ws-jitter-max-ms` |
 | Decoy traffic | `--decoy-max`, `--idle-decoy-secs` |

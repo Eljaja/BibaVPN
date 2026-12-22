@@ -14,7 +14,7 @@ use rand::Rng;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, timeout, Duration, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
@@ -876,6 +876,10 @@ fn unpack_tunnel_in(crypto: &SharedCrypto, b: &[u8]) -> anyhow::Result<Vec<u8>> 
     read_padded_frame_into(raw).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+fn udp_mux_receive_timeout(ws_ping_secs: u64) -> Option<Duration> {
+    (ws_ping_secs != 0).then(|| Duration::from_secs(ws_ping_secs.saturating_mul(3).max(5)))
+}
+
 /// One WSS session. Returns `Ok(true)` if the command channel closed (shutdown). `Ok(false)` = reconnect.
 async fn run_udp_mux_one_session<S>(
     ws: WebSocketStream<S>,
@@ -886,12 +890,8 @@ async fn run_udp_mux_one_session<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let mut udp_adaptive = AdaptivePadState::default();
-    let mut pending: HashMap<u64, PendingUdpEntry> = HashMap::new();
-    let mut flows = HashMap::<u64, ClientUdpFlow>::new();
-    let (ws_tx, mut ws_rx) = ws.split();
+    let (ws_tx, ws_rx) = ws.split();
     let ws_tx = Arc::new(Mutex::new(ws_tx));
-    let mut bad_frames: u32 = 0;
     let mut session_tasks = JoinSet::new();
     spawn_udp_mux_ping(
         &mut session_tasks,
@@ -899,6 +899,48 @@ where
         cfg.ws_ping_secs,
         cfg.ws_ping_jitter_percent,
     );
+    let mut pending = HashMap::new();
+    let received = Notify::new();
+    let io = run_udp_mux_client_io(&ws_tx, ws_rx, crypto, cfg, cmd_rx, &mut pending, &received);
+    // Race the entire I/O loop so a blocked send or writer lock cannot hide a dead peer.
+    // The client's only session task is the Ping loop, which exits on a failed write.
+    let result = if let Some(limit) = udp_mux_receive_timeout(cfg.ws_ping_secs) {
+        let silence = async {
+            while timeout(limit, received.notified()).await.is_ok() {}
+        };
+        tokio::select! {
+            _ = silence => Err(anyhow::anyhow!("udp mux: no inbound WS frames for {limit:?}")),
+            _ = session_tasks.join_next() => Err(anyhow::anyhow!("udp mux: WS ping failed")),
+            result = io => result,
+        }
+    } else {
+        io.await
+    };
+
+    for (_, entry) in pending {
+        let _ = entry
+            .reply
+            .send(Err(anyhow::anyhow!("udp mux session ended")));
+    }
+    drain_session_tasks(session_tasks).await;
+    result
+}
+
+async fn run_udp_mux_client_io<S>(
+    ws_tx: &Mutex<futures_util::stream::SplitSink<WebSocketStream<S>, Message>>,
+    mut ws_rx: futures_util::stream::SplitStream<WebSocketStream<S>>,
+    crypto: SharedCrypto,
+    cfg: &UdpMuxConfig,
+    cmd_rx: &mut mpsc::Receiver<ClientUdpCmd>,
+    pending: &mut HashMap<u64, PendingUdpEntry>,
+    received: &Notify,
+) -> anyhow::Result<bool>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut udp_adaptive = AdaptivePadState::default();
+    let mut flows = HashMap::<u64, ClientUdpFlow>::new();
+    let mut bad_frames: u32 = 0;
     let mut reclaim_tick = interval(CLIENT_PENDING_RECLAIM_TICK);
     reclaim_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -919,7 +961,7 @@ where
                             let _ = reply.send(Err(anyhow::anyhow!("udp_mux_xid_collision")));
                             continue;
                         }
-                        reclaim_closed_pending(&mut pending);
+                        reclaim_closed_pending(pending);
                         if pending.len() + flows.len() >= UDP_MUX_CLIENT_PENDING_CAP {
                             let _ = reply.send(Err(anyhow::anyhow!(
                                 "udp mux: too many pending replies (cap {})",
@@ -990,7 +1032,11 @@ where
             }
             msg = ws_rx.next() => {
                 let Some(msg) = msg else { break };
-                match msg.context("ws read")? {
+                let msg = msg.context("ws read")?;
+                if cfg.ws_ping_secs != 0 {
+                    received.notify_one();
+                }
+                match msg {
                     Message::Binary(b) => {
                         let inner = match unpack_tunnel_in(&crypto, b.as_ref()) {
                             Ok(x) => x,
@@ -1058,7 +1104,7 @@ where
                 }
             }
             _ = reclaim_tick.tick() => {
-                reclaim_closed_pending(&mut pending);
+                reclaim_closed_pending(pending);
                 let mut closed = Vec::new();
                 flows.retain(|&xid, flow| {
                     if flow.reply.is_closed() || flow.active.elapsed() >= flow.idle {
@@ -1082,13 +1128,6 @@ where
             }
         }
     }
-
-    for (_, entry) in pending.drain() {
-        let _ = entry
-            .reply
-            .send(Err(anyhow::anyhow!("udp mux session ended")));
-    }
-    drain_session_tasks(session_tasks).await;
     Ok(shutdown)
 }
 
@@ -2078,6 +2117,90 @@ mod tests {
 
         drop(cmd_tx);
         let _ = tokio::time::timeout(Duration::from_secs(2), session).await;
+    }
+
+    #[test]
+    fn client_receive_timeout_tracks_ping_period() {
+        assert_eq!(udp_mux_receive_timeout(0), None);
+        assert_eq!(udp_mux_receive_timeout(1), Some(Duration::from_secs(5)));
+        assert_eq!(udp_mux_receive_timeout(25), Some(Duration::from_secs(75)));
+        assert_eq!(
+            udp_mux_receive_timeout(u64::MAX),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+
+    #[tokio::test]
+    async fn client_session_ping_write_failure_ends_session_before_silence_timeout() {
+        let _guard = test_hooks::server_stress_lock().await;
+        // Keep reads pending while the first Ping hits a broken pipe.
+        let (reader, _peer) = tokio::io::duplex(64);
+        let (writer, closed) = tokio::io::duplex(64);
+        drop(closed);
+        let transport = tokio::io::join(reader, writer);
+        let ws = WebSocketStream::from_raw_socket(transport, Role::Client, None).await;
+        let (_tx, mut rx) = mpsc::channel(1);
+        let cfg = test_udp_mux_cfg(1);
+        let session = run_udp_mux_one_session(ws, test_session_crypto(), &cfg, &mut rx);
+        let err = timeout(Duration::from_secs(3), session)
+            .await
+            .expect("a failed Ping must wake the driver")
+            .unwrap_err();
+        assert!(err.to_string().contains("ping failed"));
+        assert_ping_tasks_gone().await;
+    }
+
+    #[tokio::test]
+    async fn client_session_silence_interrupts_even_a_blocked_datagram_write() {
+        let _guard = test_hooks::server_stress_lock().await;
+        let (stream, _silent_peer) = tokio::io::duplex(1);
+        let ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (reply, result) = tokio::sync::oneshot::channel();
+        tx.send(ClientUdpCmd::Forward {
+            xid: 42,
+            dst_host: "1.1.1.1".into(),
+            dst_port: 53,
+            payload: b"query".to_vec(),
+            reply,
+        })
+        .await
+        .unwrap();
+        let cfg = test_udp_mux_cfg(1);
+        let session = run_udp_mux_one_session(ws, test_session_crypto(), &cfg, &mut rx);
+        let err = timeout(Duration::from_secs(8), session)
+            .await
+            .expect("blocked send must not prevent reconnect")
+            .unwrap_err();
+        assert!(err.to_string().contains("no inbound WS frames"));
+        assert!(result.await.unwrap().is_err());
+        assert_ping_tasks_gone().await;
+    }
+
+    #[tokio::test]
+    async fn client_session_pongs_keep_idle_mux_alive_until_peer_goes_silent() {
+        let _guard = test_hooks::server_stress_lock().await;
+        let (client, mut peer) = ws_duplex_pair().await;
+        let (_tx, mut rx) = mpsc::channel(1);
+        let cfg = test_udp_mux_cfg(1);
+        let session = run_udp_mux_one_session(client, test_session_crypto(), &cfg, &mut rx);
+        tokio::pin!(session);
+        // Flush the automatic Pong, then leave subsequent Pings unanswered.
+        tokio::select! {
+            result = &mut session => panic!("session ended before Ping: {result:?}"),
+            msg = timeout(Duration::from_secs(3), peer.next()) => {
+                assert!(matches!(msg.unwrap().unwrap().unwrap(), Message::Ping(_)));
+                peer.flush().await.unwrap();
+            }
+        }
+        let pong_sent = tokio::time::Instant::now();
+        let err = timeout(Duration::from_secs(8), session)
+            .await
+            .expect("outbound Pings cannot keep a silent session alive")
+            .unwrap_err();
+        assert!(err.to_string().contains("no inbound WS frames"));
+        assert!(pong_sent.elapsed() >= Duration::from_secs(5));
+        assert_ping_tasks_gone().await;
     }
 
     #[tokio::test]

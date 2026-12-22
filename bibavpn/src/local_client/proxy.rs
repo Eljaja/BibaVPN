@@ -81,6 +81,10 @@ impl Proxy {
         if !self.cfg.use_tcp_mux {
             return self.dedicated(local, host, port, prefix, reply).await;
         }
+        // Only retry a full session when the exit has not attempted TCP connect.
+        // Never replay an ambiguous reset, lost confirmation or local reply failure.
+        let mut full = [0u64; 4];
+        let mut full_count = 0;
         for attempt in 0..TCP_MUX_SLOT_RETRIES {
             if self.slot.lock().await.is_none() {
                 if let Err(e) = connect_tcp_mux_handle(&self.cfg, &self.slot, &self.session).await {
@@ -90,21 +94,33 @@ impl Proxy {
             let handle = {
                 let slot = self.slot.lock().await;
                 let Some(pool) = slot.as_ref() else { continue };
-                pool.pick().await
+                pool.pick_excluding(&full[..full_count]).await
             };
-            if let Some(handle) = handle {
+            if let Some((id, handle)) = handle {
                 match handle
                     .open_confirmed(local, host, port, &mut prefix, reply)
                     .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        if !self.cfg.force_tunnel {
+                            CONFIRMED_OPENS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok(());
+                    }
                     Err(MuxOpenStreamDropped { local: socket, err }) => {
                         local = socket;
+                        if err.is::<tcp_mux::MuxSessionFull>() && full_count < full.len() {
+                            full[full_count] = id;
+                            full_count += 1;
+                            if full_count < usize::from(self.cfg.ws_parallel) && attempt + 1 < TCP_MUX_SLOT_RETRIES {
+                                continue;
+                            }
+                        }
                         if self.cfg.reality_target.is_none()
                             && (err.is::<tcp_mux::MuxSessionFull>()
                                 || err.is::<tcp_mux::MuxConfirmationUnsupported>())
                         {
-                            // Both errors precede OPEN. Keep the existing pool alive.
+                            // Admission and capability failures leave the destination untouched.
                             return self.dedicated(local, host, port, prefix, reply).await;
                         }
                         if !tcp_mux_writer_gone(&err) || attempt + 1 == TCP_MUX_SLOT_RETRIES {
@@ -112,6 +128,11 @@ impl Proxy {
                         }
                     }
                 }
+            } else if full_count != 0 {
+                if self.cfg.reality_target.is_none() {
+                    return self.dedicated(local, host, port, prefix, reply).await;
+                }
+                return reply.reject(&mut local, tcp_mux::MuxSessionFull.into()).await;
             }
             tcp_mux::prune_stopped_mux_sessions(&self.slot).await;
             sleep_mux_slot_retry(attempt).await;
