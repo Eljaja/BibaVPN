@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The headless client can reject connections to `localhost` and private addresses instead of making them outside the tunnel. Enable it with `--block-direct`, which remains off by default.
+
 ## 1.7.8
 
 - TCP mux allows 8 MiB of extra server capacity for draining writes. A pre-connect `BUSY` rejection lets the client try another session without duplicating a connection. Confirmations take priority over bulk data, credit updates coalesce, and peers can report denied window growth.

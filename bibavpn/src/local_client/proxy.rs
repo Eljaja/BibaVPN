@@ -204,7 +204,7 @@ impl Proxy {
         reply: ConnectReply,
     ) -> anyhow::Result<()> {
         if self.cfg.direct(&host) {
-            let remote = match direct_socket(&host, port).await {
+            let remote = match direct_socket(&self.cfg, &host, port).await {
                 Ok(socket) => socket,
                 Err(e) => return reply.reject(&mut local, e).await,
             };
@@ -228,7 +228,7 @@ impl Proxy {
                 .is_some_and(|sni| crate::domain_route::matches_active_bypass(&sni))
             {
                 drop(remote);
-                return relay(local, direct_socket(&host, port).await?, &prefix).await;
+                return relay(local, direct_socket(&self.cfg, &host, port).await?, &prefix).await;
             }
             return relay(local, remote, &prefix).await;
         }
@@ -289,7 +289,7 @@ impl Proxy {
             // A persistent proxy connection can switch from plain HTTP to CONNECT.
             *cached = None;
             if direct {
-                let stream = direct_socket(host, port).await?;
+                let stream = direct_socket(&self.cfg, host, port).await?;
                 return Ok(self.upgrade(req, stream));
             }
             let stream = self.tunnel_socket(host, port).await?;
@@ -332,7 +332,8 @@ impl Proxy {
             }
         }
         let sender = if direct {
-            self.http_sender(direct_socket(host, port).await?).await?
+            self.http_sender(direct_socket(&self.cfg, host, port).await?)
+                .await?
         } else {
             self.http_sender(self.tunnel_socket(host, port).await?)
                 .await?
@@ -406,7 +407,11 @@ fn empty_response(status: StatusCode) -> Response<ProxyBody> {
     response
 }
 
-async fn direct_socket(host: &str, port: u16) -> anyhow::Result<TcpStream> {
+async fn direct_socket(cfg: &ClientCfg, host: &str, port: u16) -> anyhow::Result<TcpStream> {
+    anyhow::ensure!(
+        !cfg.block_direct,
+        "direct connection to {host} is blocked by --block-direct"
+    );
     log_direct_bypass(host);
     let remote = crate::outbound_protect::tcp_connect_host_protected(host, port).await?;
     let _ = remote.set_nodelay(true);

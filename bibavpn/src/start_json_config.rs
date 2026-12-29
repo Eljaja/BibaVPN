@@ -783,6 +783,7 @@ fn start_json_into_options(j: StartJson, install_split_routes: bool) -> anyhow::
         socks_bind,
         socks_auth,
         http_proxy_bind,
+        block_direct: false,
         insecure_tls,
         max_pad,
         junk_frames,
