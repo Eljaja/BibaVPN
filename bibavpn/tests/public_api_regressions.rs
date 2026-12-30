@@ -28,6 +28,7 @@ fn start_json_defaults_are_stable() {
     assert_eq!(o.server_port, 8443);
     assert_eq!(o.socks_bind, "127.0.0.1:1080");
     assert_eq!(o.http_proxy_bind, None);
+    assert!(!o.block_direct);
     assert_eq!(o.ws_path, "/ws");
     assert_eq!(o.proto, 3);
     assert_eq!(o.proto_domain, "default");

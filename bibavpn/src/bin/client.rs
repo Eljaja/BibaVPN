@@ -76,6 +76,10 @@ struct Args {
     #[arg(long)]
     http_proxy: Option<String>,
 
+    /// Reject connections to localhost and private addresses instead of making them outside the tunnel.
+    #[arg(long, default_value_t = false)]
+    block_direct: bool,
+
     #[arg(long)]
     insecure: bool,
 
@@ -869,6 +873,7 @@ fn options_from_args(args: Args, matches: &clap::ArgMatches) -> anyhow::Result<L
         socks_bind,
         socks_auth,
         http_proxy_bind,
+        block_direct: args.block_direct,
         insecure_tls,
         max_pad,
         junk_frames,
@@ -1137,6 +1142,14 @@ mod protocol_and_tls_precedence_tests {
             .try_get_matches_from(argv.iter().copied())
             .unwrap();
         options_from_args(Args::from_arg_matches(&matches).unwrap(), &matches)
+    }
+
+    #[test]
+    fn block_direct_is_opt_in() {
+        let mut argv = vec!["client", "--server", "vpn.example:443", "--lab"];
+        assert!(!options_for(&argv).unwrap().block_direct);
+        argv.push("--block-direct");
+        assert!(options_for(&argv).unwrap().block_direct);
     }
 
     #[test]

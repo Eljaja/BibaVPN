@@ -265,6 +265,8 @@ pub struct LocalClientOptions {
     /// When set, SOCKS5 listener requires RFC 1929 username/password (no no-auth).
     pub socks_auth: Option<(String, String)>,
     pub http_proxy_bind: Option<String>,
+    /// Reject connections that would leave outside the tunnel (see `domain_route`).
+    pub block_direct: bool,
     /// Passed through for decoy GETs and logging.
     pub insecure_tls: bool,
     pub max_pad: u8,
@@ -341,6 +343,7 @@ struct ClientCfg {
     outer_setup_timeout: Duration,
     /// Temporary connectivity checks must never use process-global bypass routes.
     force_tunnel: bool,
+    block_direct: bool,
     server_host: String,
     server_port: u16,
     sni: String,
@@ -1175,6 +1178,7 @@ async fn run_local_client_session(
         route,
         outer_setup_timeout: OUTER_SETUP_TIMEOUT,
         force_tunnel,
+        block_direct: opts.block_direct,
         server_host: opts.server_host.clone(),
         server_port: opts.server_port,
         sni: crate::reality::effective_tls_sni(&opts.sni, opts.reality_target.as_deref()),
@@ -2116,6 +2120,7 @@ mod session_shutdown_tests {
             socks_bind: socks_bind.to_string(),
             socks_auth: None,
             http_proxy_bind: Some(http_bind.to_string()),
+            block_direct: false,
             insecure_tls: true,
             max_pad: 0,
             junk_frames: 0,
@@ -2361,6 +2366,86 @@ mod session_shutdown_tests {
     }
 
     #[tokio::test]
+    async fn block_direct_rejects_local_targets_on_every_proxy_path() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+        let target = origin.local_addr().expect("origin addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = origin.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        for (block_direct, socks_reply, http_status) in
+            [(false, 0, "HTTP/1.1 200"), (true, 1, "HTTP/1.1 502")]
+        {
+            let socks_probe = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("socks probe bind");
+            let socks_bind = socks_probe.local_addr().expect("socks probe addr");
+            drop(socks_probe);
+            let http_probe = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("http probe bind");
+            let http_bind = http_probe.local_addr().expect("http probe addr");
+            drop(http_probe);
+
+            let mut opts = local_client_test_options(socks_bind, http_bind);
+            opts.block_direct = block_direct;
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let client = tokio::spawn(run_local_client(opts, shutdown_rx, Some(ready_tx)));
+            tokio::task::spawn_blocking(move || ready_rx.recv_timeout(Duration::from_secs(1)))
+                .await
+                .expect("ready waiter join")
+                .expect("local listeners ready");
+
+            let mut socks = TcpStream::connect(socks_bind).await.expect("socks connect");
+            socks.write_all(&[5, 1, 0]).await.expect("socks greeting");
+            let mut head = [0u8; 2];
+            socks.read_exact(&mut head).await.expect("socks method");
+            let [hi, lo] = target.port().to_be_bytes();
+            socks
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, hi, lo])
+                .await
+                .expect("socks request");
+            timeout(Duration::from_secs(1), socks.read_exact(&mut head))
+                .await
+                .expect("socks reply timeout")
+                .expect("socks reply");
+            assert_eq!(head, [5, socks_reply], "block_direct={block_direct}");
+
+            for request in [
+                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+                format!("GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+            ] {
+                let mut http = TcpStream::connect(http_bind).await.expect("http connect");
+                http.write_all(request.as_bytes())
+                    .await
+                    .expect("http request");
+                let mut status = [0u8; 12];
+                timeout(Duration::from_secs(1), http.read_exact(&mut status))
+                    .await
+                    .expect("http reply timeout")
+                    .expect("http reply");
+                assert_eq!(status, http_status.as_bytes(), "{request:?}");
+            }
+
+            shutdown_tx.send(true).expect("shutdown send");
+            timeout(Duration::from_secs(2), client)
+                .await
+                .expect("local client shutdown timeout")
+                .expect("local client join")
+                .expect("local client result");
+        }
+    }
+
+    #[tokio::test]
     async fn session_guard_clone_drop_does_not_abort_tasks() {
         let (_tx, rx) = watch::channel(false);
         let session = SessionGuard::new(rx);
@@ -2410,6 +2495,7 @@ mod http_split_bypass_tests {
             route: crate::yb_mesh::ServerRoute::Direct,
             outer_setup_timeout: OUTER_SETUP_TIMEOUT,
             force_tunnel: false,
+            block_direct: false,
             server_host: "127.0.0.1".into(),
             server_port: 1,
             sni: "localhost".into(),

@@ -230,6 +230,7 @@ mod tests {
             socks_bind: "127.0.0.1:1080".into(),
             socks_auth: None,
             http_proxy_bind: None,
+            block_direct: false,
             insecure_tls: false,
             max_pad: 64,
             junk_frames: 0,

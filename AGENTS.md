@@ -251,6 +251,9 @@ clients using the same `--proto` / invite
 set `dummy_interval_secs`
 - Client `--decoy-gets`, `--decoy-gets-interval-secs`,
 `--decoy-gets-paths` — not part of invite JSON (client-only)
+- Client `--block-direct` — reject TCP connections to `localhost` and to loopback,
+private and link-local addresses, which otherwise go direct (`domain_route.rs`);
+off by default, not part of invite or start JSON
 - `--ws-parallel` **1..=4** — parallel outer WSS sessions + mux RR (ordinary TLS and **REALITY**)
 - `--ws-jitter-min-ms` / `--ws-jitter-max-ms` (or legacy `--ws-binary-send-jitter-ms`)
 - `--idle-decoy-secs` — background HTTPS when mux idle (merged with preset;
